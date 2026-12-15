@@ -276,3 +276,44 @@ def test_linked_worktree_uses_its_own_index(repo, tmp_path_factory):
     git(linked, 'add', '--', 'README.md')
     assert run(repo).returncode == 0
     assert run(linked).returncode == 1
+
+
+def test_index_record_rejects_control_bytes_but_keeps_space_and_unicode(checks):
+    metadata = b'100644 ' + b'0' * 40 + b' 0\t'
+    good = 'docs/section é.md'
+    assert list(checks._entries(metadata + os.fsencode(good) + b'\0')) == [good]
+    for delimiter in (b'\t', b'\n', b'\r', b'\x1f', b'\x7f'):
+        with pytest.raises(checks.InvalidIndexPath, match='control character'):
+            checks._entries(metadata + b'notes' + delimiter + b'backup.md\0')
+
+
+def test_unsupported_staged_path_is_reported_as_blocking(checks, monkeypatch, capsys):
+    def invalid_path(*args):
+        raise checks.InvalidIndexPath('Index path contains a control character')
+
+    monkeypatch.setattr(checks.sys, 'argv', [str(RUNNER), str(ROOT), str(ROOT)])
+    monkeypatch.setattr(checks, 'check_staged', invalid_path)
+    assert checks.main() == 1
+    assert 'control character' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(('span', 'start', 'end', 'status'), [
+    ('8-12', '09', '10', 0),
+    ('8-12', '6', '7', 1),
+    ('8-', '8', '8', 0),
+    ('8-12', '13', '11', 0),
+    ('', '1', '1', 1),
+    ('8-12', 'unknown', '10', 0),
+    ('unknown-12', '1', '1', 0),
+    ('8-12-20', '1', '1', 0),
+    ('12-8', '1', '1', 0),
+])
+def test_span_attribution_requires_valid_decimal_bounds(span, start, end, status):
+    env = dict(os.environ, ZETETIC_DIFF_RANGES=f'file.py:{span}')
+    result = subprocess.run(
+        ['bash', '-c', 'source "$1"; ds_touches file.py "$2" "$3"',
+         'test-span', str(ROOT / 'tools/lib/diff-scope.sh'), start, end],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == status
+    assert not result.stderr
