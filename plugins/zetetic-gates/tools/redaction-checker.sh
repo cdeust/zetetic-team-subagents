@@ -52,6 +52,19 @@
 # v2.9.1 + petergyang/no-ai-slop, MIT; house deltas). Issue: #43.
 
 set -euo pipefail
+
+REDACT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REDACT_DIFF_SCOPE_LIB="$REDACT_SELF_DIR/lib/diff-scope.sh"
+if [[ ! -f "$REDACT_DIFF_SCOPE_LIB" ]]; then
+  echo "redaction-checker: diff-scope library not found at $REDACT_DIFF_SCOPE_LIB" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+source "$REDACT_DIFF_SCOPE_LIB"
+
+if [[ "${1:-}" == "--staged" ]]; then
+  ds_staged redaction-checker.sh
+fi
 shopt -s extglob   # inline-code-span stripping in scan_file uses *(...)
 
 # ── Locale ─────────────────────────────────────────────────────────────
@@ -123,14 +136,23 @@ if [[ -f "$repo_root/.zetetic.conf" ]]; then
   [[ -n "$profile_line" ]] && ZETETIC_PROFILE="${profile_line#*=}"
 fi
 
+# ── Diff scoping ───────────────────────────────────────────────────────
+# REDACT-STAGED-PREEXISTING: in --staged mode a finding is reported only on a
+# line the commit added or changed. A document with 25 pre-existing em dashes
+# re-reported all 25 on every commit that touched it, telling the author of a
+# one-line change to fix 25 lines they did not write.
+#
+# This narrows the STAGED-CONTENT path ONLY. --stdin is the assistant's own
+# outgoing message and the commit messages, PR bodies and comments it writes:
+# that text is wholly new, has no diff, and whole-text scanning is correct
+# there, so --stdin never sets ZETETIC_DIFF_RANGES and is untouched. --full and
+# a plain --files audit likewise stay whole-file. The two paths are kept apart
+# by WHO sets the variable, not by a flag read inside the scan loop.
 # ── File selection ─────────────────────────────────────────────────────
 mode="${1:-}"
+[[ "$mode" == "--files" ]] || unset ZETETIC_DIFF_RANGES
 files=()
 case "$mode" in
-  --staged)
-    while IFS= read -r f; do files+=("$f"); done \
-      < <(git diff --cached --name-only --diff-filter=ACM 2>/dev/null | grep -E "$COPY_INCLUDE" | grep -Ev "$COPY_EXCLUDE" || true)
-    ;;
   --files)
     shift
     [[ $# -eq 0 ]] && { echo "usage: $0 --files <f1> [f2 ...]" >&2; exit 2; }
@@ -174,6 +196,10 @@ esac
 
 # ── Scan ───────────────────────────────────────────────────────────────
 findings=0
+# Copy lines left unjudged because this commit did not change them (diff
+# scoping). Reported, not hidden: a gate that quietly narrows what it looks at
+# is indistinguishable from a gate that stopped working.
+unchanged_lines=0
 
 # Remove the parts of a line that are NOT reader-facing copy, leaving the prose
 # the rule set is entitled to judge. Result in $STRIPPED (an out-variable, not
@@ -196,6 +222,48 @@ strip_noncopy() {
 
 # --stdin sets STDIN_LABEL above; every other mode leaves it empty.
 : "${STDIN_LABEL:=}"
+scan_copy_line() {
+  local label="$1" lineno="$2" line="$3"
+  strip_noncopy "$line"; line="$STRIPPED"
+  # Matching uses bash's builtin `=~` (ERE, same dialect as `grep -E`) and
+  # BASH_REMATCH for the excerpt. The previous form spawned up to twelve
+  # `printf | grep` subprocesses PER LINE, which cost 111s on this repo's
+  # own README alone — a checker that slow gets skipped, and a skipped gate
+  # enforces nothing. Builtin matching is subprocess-free.
+  # `if/then/fi`, never `[[ ]] && { }`: under `set -e` a trailing `&&` list
+  # whose test is false makes the loop, and therefore scan_file, return
+  # non-zero, which aborted the script before it could print its summary or
+  # exit 0. A clean file reported failure.
+  if [[ "$line" == *"$EM_DASH_RE"* ]]; then
+    echo "$label:$lineno: EM_DASH: house rule is zero em dashes in copy (redaction §14)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $BANNED_RE ]]; then
+    echo "$label:$lineno: BANNED_WORD: ${BASH_REMATCH[2]} (redaction §7)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $WEASEL_RE ]]; then
+    echo "$label:$lineno: WEASEL: ${BASH_REMATCH[0]} — name the source or cut (redaction §5/§23)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $CONTRAST_RE ]]; then
+    echo "$label:$lineno: CONTRAST: ${BASH_REMATCH[0]:0:60} (redaction §9/§35)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $SETUP_RE ]]; then
+    echo "$label:$lineno: SETUP: ${BASH_REMATCH[0]} (redaction §27-31)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $PUFF_RE ]]; then
+    echo "$label:$lineno: PUFFERY: ${BASH_REMATCH[0]} (redaction §1/§4/§8/§20-22)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $LABEL_RE ]]; then
+    echo "$label:$lineno: BOLD_LABEL: ${BASH_REMATCH[0]:0:60} (redaction §15/§16)"
+    findings=$((findings + 1))
+  fi
+}
+
 scan_file() {
   local f="$1" in_fence=0 lineno=0 line
   # Findings name the file the reader will open; for --stdin there is none, so
@@ -207,49 +275,26 @@ scan_file() {
     # skip fenced code blocks — code and quoted commands aren't copy
     if [[ "$line" =~ ^\`\`\` ]]; then in_fence=$((1 - in_fence)); continue; fi
     [[ $in_fence -eq 1 ]] && continue
-    strip_noncopy "$line"; line="$STRIPPED"
-    # Matching uses bash's builtin `=~` (ERE, same dialect as `grep -E`) and
-    # BASH_REMATCH for the excerpt. The previous form spawned up to twelve
-    # `printf | grep` subprocesses PER LINE, which cost 111s on this repo's
-    # own README alone — a checker that slow gets skipped, and a skipped gate
-    # enforces nothing. Builtin matching is subprocess-free.
-    # `if/then/fi`, never `[[ ]] && { }`: under `set -e` a trailing `&&` list
-    # whose test is false makes the loop, and therefore scan_file, return
-    # non-zero, which aborted the script before it could print its summary or
-    # exit 0. A clean file reported failure.
-    if [[ "$line" == *"$EM_DASH_RE"* ]]; then
-      echo "$label:$lineno: EM_DASH: house rule is zero em dashes in copy (redaction §14)"
-      findings=$((findings + 1))
+    # Diff scoping (REDACT-STAGED-PREEXISTING): under --staged, judge only the
+    # lines this commit added or changed. Every rule below is line-scoped, so
+    # one guard here covers all of them. Off (and a no-op) in every other mode.
+    # The line is counted as pre-existing copy rather than silently vanishing,
+    # so the summary can say the gate narrowed its scope instead of looking as
+    # though a clean file had no patterns in it at all.
+    if ! ds_touches "$label" "$lineno"; then
+      unchanged_lines=$((unchanged_lines + 1))
+      continue
     fi
-    if [[ "$line" =~ $BANNED_RE ]]; then
-      echo "$label:$lineno: BANNED_WORD: ${BASH_REMATCH[2]} (redaction §7)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $WEASEL_RE ]]; then
-      echo "$label:$lineno: WEASEL: ${BASH_REMATCH[0]} — name the source or cut (redaction §5/§23)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $CONTRAST_RE ]]; then
-      echo "$label:$lineno: CONTRAST: ${BASH_REMATCH[0]:0:60} (redaction §9/§35)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $SETUP_RE ]]; then
-      echo "$label:$lineno: SETUP: ${BASH_REMATCH[0]} (redaction §27-31)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $PUFF_RE ]]; then
-      echo "$label:$lineno: PUFFERY: ${BASH_REMATCH[0]} (redaction §1/§4/§8/§20-22)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $LABEL_RE ]]; then
-      echo "$label:$lineno: BOLD_LABEL: ${BASH_REMATCH[0]:0:60} (redaction §15/§16)"
-      findings=$((findings + 1))
-    fi
+    scan_copy_line "$label" "$lineno" "$line"
   done < "$f"
 }
 
 for f in "${files[@]}"; do scan_file "$f"; done
 
+if [[ $unchanged_lines -gt 0 ]]; then
+  echo "redaction: $unchanged_lines copy line(s) in the changed files were not judged — this commit did not"
+  echo "           change them. Run --files on the file to review all of its copy."
+fi
 if [[ $findings -gt 0 ]]; then
   echo "redaction: $findings candidate pattern(s) in reader-facing copy. Authoritative inventory: skills/writing/redaction.md"
   if [[ "$ZETETIC_PROFILE" == "strict" ]]; then
