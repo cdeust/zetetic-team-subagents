@@ -67,8 +67,9 @@ log="$FIXTURE_LOG/ssh.$$"
 printf '%s' "${SSH_AGENT_PID-}" > "$FIXTURE_LOG/agent-pid"
 : > "$log.ready"
 if [ -n "${FIXTURE_BLOCK-}" ]; then
-  # A blocked transport hangs until Git goes away, then ends as a real client would.
-  while kill -0 "$PPID" 2>/dev/null; do sleep 0.05; done
+  # Wait for Git to close the transport input. On Ubuntu Git can start this
+  # wrapper through dash, so the wrapper's immediate parent is not always Git.
+  cat >/dev/null
   exit 255
 fi
 grep -qx signed=0 "$log.env" || exit 255
@@ -127,6 +128,7 @@ def kill(pid) -> None:
     try:
         os.kill(int(pid), signal.SIGKILL)
     except (ProcessLookupError, ValueError):
+        # Cleanup also accepts an already exited process or an absent PID.
         pass
 
 
@@ -135,6 +137,7 @@ def kill_group(leader: int) -> None:
     try:
         os.killpg(leader, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
+        # An absent group or an unreaped zombie has no running child to stop.
         pass
 
 
