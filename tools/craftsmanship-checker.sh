@@ -9,12 +9,12 @@
 #   tools/craftsmanship-checker.sh --full                # audit sweep over tracked files
 #
 # Exit codes: 0 no blocking findings (or permissive), 1 blocking findings, 2 usage/config error.
-# (pre-commit treats any non-zero as a block, so usage errors also stop a commit — intended.)
+# Unsupported changed names block before a staged scan; the hook host decides how to handle usage errors.
 #
 # Profile (CRAFTSMANSHIP_PROFILE): strict | standard | permissive (default standard).
 #   standard   — errors block, warnings inform.
 #   strict     — warnings promoted to errors.
-#   permissive — always exit 0, still reports.
+#   permissive — findings from detectors still report but do not block.
 # A committed .craftsmanship.conf value OVERRIDES the live env (sourced after the env default).
 # Bad profile value => exit 2 to stderr.
 #
@@ -22,7 +22,7 @@
 # threshold, downgrade a rule block->advise, or turn it off. Unlike zetetic-checker,
 # there is NO anti-tamper guard. Defaults stay strict and sourced (see below).
 #
-# Findings + summary go to STDOUT. stderr is reserved for usage/config errors.
+# Findings and summary go to stdout. Usage, config and staged input diagnostics go to stderr.
 # Per finding: '<RULE> (<error|warn>)    <file>:<line>: <head -c 80 of line>'.
 #
 # Detectors (audit §5). BLOCK = deterministic; ADVISE = heuristic.

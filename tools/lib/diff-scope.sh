@@ -43,6 +43,11 @@ ds_touches() {
   [[ -n "${ZETETIC_DIFF_RANGES+set}" ]] || return 0
   [[ "$target" == "$DS_TARGET" ]] || ds_ranges_for "$target"
   [[ "$DS_RANGES" == '*' ]] && return 0
+  # Bash arithmetic accepts expressions. Only bounded decimal integers may
+  # enter it, and an invalid record must not suppress a finding.
+  local decimal='^[0-9]{1,9}$'
+  [[ "$start" =~ $decimal && "$end" =~ $decimal ]] || return 0
+  start=$((10#$start)); end=$((10#$end))
   ranges="$DS_RANGES"
   [[ -n "$ranges" ]] || return 1
   [[ "$start" -gt "$end" ]] && { local swap="$start"; start="$end"; end="$swap"; }
@@ -50,7 +55,14 @@ ds_touches() {
   while [[ -n "$ranges" ]]; do
     range="${ranges%%,*}"
     ranges="${ranges#*,}"
-    from="${range%%-*}"; to="${range##*-}"
+    [[ "$range" == *-* ]] || return 0
+    from="${range%%-*}"; to="${range#*-}"
+    [[ "$from" =~ $decimal && ( -z "$to" || "$to" =~ $decimal ) ]] || return 0
+    from=$((10#$from))
+    if [[ -n "$to" ]]; then
+      to=$((10#$to))
+      [[ "$from" -le "$to" ]] || return 0
+    fi
     [[ "$end" -ge "$from" && ( -z "$to" || "$start" -le "$to" ) ]] && return 0
   done
   return 1

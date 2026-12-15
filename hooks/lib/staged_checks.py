@@ -17,6 +17,11 @@ CHECKERS = ('craftsmanship-checker.sh', 'redaction-checker.sh')
 HUNK = re.compile(rb'^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@[^\n]*\n', re.MULTILINE)
 CONFIGS = ('.craftsmanship.conf', '.claude/craftsmanship.conf', '.zetetic.conf')
 REGULAR_MODES = {'100644', '100755'}  # gitformat-index: regular file modes.
+CONTROL_BYTE = re.compile(rb'[\x00-\x1f\x7f]')
+
+
+class InvalidIndexPath(ValueError):
+    """An index pathname cannot be represented safely by the checker protocol."""
 
 
 def environment():
@@ -49,6 +54,19 @@ def _entries(raw):
             raise ValueError(f'Unsafe index path: {path!r}')
         entries[path] = (mode, oid)
     return entries
+
+
+def _staged_names(raw):
+    """Check only paths passed from the snapshot to the checkers."""
+    names = []
+    for path in raw.split(b'\0'):
+        if not path:
+            continue
+        name = os.fsdecode(path)
+        if CONTROL_BYTE.search(path):
+            raise InvalidIndexPath(f'Index path contains a control character: {name!r}')
+        names.append(name)
+    return names
 
 
 def _scope(raw):
@@ -132,13 +150,14 @@ def _copy_index(source, target):
 def _selection(repo, env):
     """All selection and reporting inputs use the same private index and HEAD."""
     entries = git(repo, ['ls-files', '--stage', '-z'], env)
+    parsed = _entries(entries)
     head = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', 'HEAD'],
                           env=env, capture_output=True)
     ref = [head.stdout.decode().strip()] if head.returncode == 0 else []
     changed = git(repo, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR',
                          *ref, '--'], env)
-    names = [os.fsdecode(p) for p in changed.split(b'\0') if p]
-    return entries, names, _ranges(repo, env, ref, names)
+    names = _staged_names(changed)
+    return entries, parsed, names, _ranges(repo, env, ref, names)
 
 
 def freeze(repo, env):
@@ -150,10 +169,10 @@ def freeze(repo, env):
         private = Path(directory) / 'index'
         _copy_index(source, private)
         frozen = dict(env, GIT_INDEX_FILE=str(private), GIT_OPTIONAL_LOCKS='0')
-        entries, names, ranges = _selection(repo, frozen)
+        entries, parsed, names, ranges = _selection(repo, frozen)
     if entries != git(repo, ['ls-files', '--stage', '-z'], live):
         raise ValueError('Index changed during snapshot; rerun the gate')
-    return (_entries(entries), names), ranges
+    return (parsed, names), ranges
 
 
 def _materialize(repo, snapshot, selection, env):
@@ -215,6 +234,10 @@ def main():
         if len(sys.argv) not in (3, 4):
             raise ValueError('usage: staged_checks.py PLUGIN_ROOT TARGET_REPO [CHECKER]')
         return check_staged(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), *sys.argv[3:])
+    except InvalidIndexPath as exc:
+        # An unsupported staged name is a blocking finding, not a checker outage.
+        print(f'Staged checks: {exc}', file=sys.stderr)
+        return 1
     except (OSError, ValueError) as exc:
         print(f'Staged checks: {exc}', file=sys.stderr)
         return 2
