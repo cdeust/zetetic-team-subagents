@@ -193,3 +193,13 @@ def test_an_index_edit_while_reading_ranges_requests_a_retry(repo, monkeypatch):
     monkeypatch.setattr(checks, '_ranges', stage_next_draft)
     with pytest.raises(ValueError, match='Index changed during snapshot'):
         checks.freeze(repo, checks.environment())
+
+
+def test_inter_hunk_context_does_not_attribute_unchanged_copy(repo):
+    git(repo, 'config', 'diff.interHunkContext', '8')
+    before = 'Heading\nOld — line.\nSummary\n'
+    after = 'New heading\nOld — line.\nNew summary\n'
+    _stage(repo, 'README.md', before, after)
+    for result in (_direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'EM_DASH' not in result.stdout

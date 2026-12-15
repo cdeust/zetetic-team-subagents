@@ -96,7 +96,8 @@ def _ranges(repo, env, ref, names):
     records = {checker: [] for checker in CHECKERS}
     for name in names:
         raw = git(repo, ['--literal-pathspecs', 'diff', '--cached', '--no-color', '--no-ext-diff',
-                         '--no-textconv', '-U0', '--diff-filter=ACMR', *ref, '--', name], env)
+                         '--no-textconv', '-U0', '--inter-hunk-context=0',
+                         '--diff-filter=ACMR', *ref, '--', name], env)
         scopes = _scope(raw)
         if scopes is None:
             continue
