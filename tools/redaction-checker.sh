@@ -52,6 +52,19 @@
 # v2.9.1 + petergyang/no-ai-slop, MIT; house deltas). Issue: #43.
 
 set -euo pipefail
+
+REDACT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REDACT_DIFF_SCOPE_LIB="$REDACT_SELF_DIR/lib/diff-scope.sh"
+if [[ ! -f "$REDACT_DIFF_SCOPE_LIB" ]]; then
+  echo "redaction-checker: diff-scope library not found at $REDACT_DIFF_SCOPE_LIB" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+source "$REDACT_DIFF_SCOPE_LIB"
+
+if [[ "${1:-}" == "--staged" ]]; then
+  ds_staged redaction-checker.sh
+fi
 shopt -s extglob   # inline-code-span stripping in scan_file uses *(...)
 
 # ── Locale ─────────────────────────────────────────────────────────────
@@ -135,27 +148,11 @@ fi
 # there, so --stdin never sets ZETETIC_DIFF_RANGES and is untouched. --full and
 # a plain --files audit likewise stay whole-file. The two paths are kept apart
 # by WHO sets the variable, not by a flag read inside the scan loop.
-REDACT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REDACT_DIFF_SCOPE_LIB="$REDACT_SELF_DIR/lib/diff-scope.sh"
-if [[ ! -f "$REDACT_DIFF_SCOPE_LIB" ]]; then
-  echo "redaction-checker: diff-scope library not found at $REDACT_DIFF_SCOPE_LIB" >&2
-  exit 2
-fi
-# shellcheck disable=SC1090
-source "$REDACT_DIFF_SCOPE_LIB"
-
 # ── File selection ─────────────────────────────────────────────────────
 mode="${1:-}"
+[[ "$mode" == "--files" ]] || unset ZETETIC_DIFF_RANGES
 files=()
 case "$mode" in
-  --staged)
-    while IFS= read -r f; do files+=("$f"); done \
-      < <(git diff --cached --name-only --diff-filter=ACM 2>/dev/null | grep -E "$COPY_INCLUDE" | grep -Ev "$COPY_EXCLUDE" || true)
-    # Unless the caller supplied them: hooks/lib/staged_checks.py does, because
-    # it checks frozen index blobs in a disposable repository whose own
-    # `git diff --cached` compares nothing.
-    ds_scoped || ds_ranges_from_index "$repo_root"
-    ;;
   --files)
     shift
     [[ $# -eq 0 ]] && { echo "usage: $0 --files <f1> [f2 ...]" >&2; exit 2; }
@@ -225,6 +222,48 @@ strip_noncopy() {
 
 # --stdin sets STDIN_LABEL above; every other mode leaves it empty.
 : "${STDIN_LABEL:=}"
+scan_copy_line() {
+  local label="$1" lineno="$2" line="$3"
+  strip_noncopy "$line"; line="$STRIPPED"
+  # Matching uses bash's builtin `=~` (ERE, same dialect as `grep -E`) and
+  # BASH_REMATCH for the excerpt. The previous form spawned up to twelve
+  # `printf | grep` subprocesses PER LINE, which cost 111s on this repo's
+  # own README alone — a checker that slow gets skipped, and a skipped gate
+  # enforces nothing. Builtin matching is subprocess-free.
+  # `if/then/fi`, never `[[ ]] && { }`: under `set -e` a trailing `&&` list
+  # whose test is false makes the loop, and therefore scan_file, return
+  # non-zero, which aborted the script before it could print its summary or
+  # exit 0. A clean file reported failure.
+  if [[ "$line" == *"$EM_DASH_RE"* ]]; then
+    echo "$label:$lineno: EM_DASH: house rule is zero em dashes in copy (redaction §14)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $BANNED_RE ]]; then
+    echo "$label:$lineno: BANNED_WORD: ${BASH_REMATCH[2]} (redaction §7)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $WEASEL_RE ]]; then
+    echo "$label:$lineno: WEASEL: ${BASH_REMATCH[0]} — name the source or cut (redaction §5/§23)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $CONTRAST_RE ]]; then
+    echo "$label:$lineno: CONTRAST: ${BASH_REMATCH[0]:0:60} (redaction §9/§35)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $SETUP_RE ]]; then
+    echo "$label:$lineno: SETUP: ${BASH_REMATCH[0]} (redaction §27-31)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $PUFF_RE ]]; then
+    echo "$label:$lineno: PUFFERY: ${BASH_REMATCH[0]} (redaction §1/§4/§8/§20-22)"
+    findings=$((findings + 1))
+  fi
+  if [[ "$line" =~ $LABEL_RE ]]; then
+    echo "$label:$lineno: BOLD_LABEL: ${BASH_REMATCH[0]:0:60} (redaction §15/§16)"
+    findings=$((findings + 1))
+  fi
+}
+
 scan_file() {
   local f="$1" in_fence=0 lineno=0 line
   # Findings name the file the reader will open; for --stdin there is none, so
@@ -246,44 +285,7 @@ scan_file() {
       unchanged_lines=$((unchanged_lines + 1))
       continue
     fi
-    strip_noncopy "$line"; line="$STRIPPED"
-    # Matching uses bash's builtin `=~` (ERE, same dialect as `grep -E`) and
-    # BASH_REMATCH for the excerpt. The previous form spawned up to twelve
-    # `printf | grep` subprocesses PER LINE, which cost 111s on this repo's
-    # own README alone — a checker that slow gets skipped, and a skipped gate
-    # enforces nothing. Builtin matching is subprocess-free.
-    # `if/then/fi`, never `[[ ]] && { }`: under `set -e` a trailing `&&` list
-    # whose test is false makes the loop, and therefore scan_file, return
-    # non-zero, which aborted the script before it could print its summary or
-    # exit 0. A clean file reported failure.
-    if [[ "$line" == *"$EM_DASH_RE"* ]]; then
-      echo "$label:$lineno: EM_DASH: house rule is zero em dashes in copy (redaction §14)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $BANNED_RE ]]; then
-      echo "$label:$lineno: BANNED_WORD: ${BASH_REMATCH[2]} (redaction §7)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $WEASEL_RE ]]; then
-      echo "$label:$lineno: WEASEL: ${BASH_REMATCH[0]} — name the source or cut (redaction §5/§23)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $CONTRAST_RE ]]; then
-      echo "$label:$lineno: CONTRAST: ${BASH_REMATCH[0]:0:60} (redaction §9/§35)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $SETUP_RE ]]; then
-      echo "$label:$lineno: SETUP: ${BASH_REMATCH[0]} (redaction §27-31)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $PUFF_RE ]]; then
-      echo "$label:$lineno: PUFFERY: ${BASH_REMATCH[0]} (redaction §1/§4/§8/§20-22)"
-      findings=$((findings + 1))
-    fi
-    if [[ "$line" =~ $LABEL_RE ]]; then
-      echo "$label:$lineno: BOLD_LABEL: ${BASH_REMATCH[0]:0:60} (redaction §15/§16)"
-      findings=$((findings + 1))
-    fi
+    scan_copy_line "$label" "$lineno" "$line"
   done < "$f"
 }
 

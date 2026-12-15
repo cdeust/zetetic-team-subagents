@@ -67,6 +67,10 @@ mentions_git_or_gh() {
   return 1
 }
 case "$script" in
+  staged_checks.py | */staged_checks.py)
+    echo "Staged checks require Python 3 to read the index; no checks ran." >&2
+    exit 2
+    ;;
   gate-proof.py | */gate-proof.py)
     IFS= read -r -d '' payload || true
     dequote "$payload"

@@ -94,3 +94,102 @@ def test_config_symlink_refuses(repo):
 
 def test_empty_index(repo):
     assert run(repo).returncode == 0
+
+
+def _stage(repo, filename, before, after):
+    path = repo / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(before, encoding='utf-8')
+    git(repo, 'add', '--', filename)
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+    path.write_text(after, encoding='utf-8')
+    git(repo, 'add', '--', filename)
+    return path
+
+
+def _direct(repo, checker):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(ZETETIC_PROFILE='strict', CRAFTSMANSHIP_PROFILE='strict')
+    script = ROOT / 'tools' / f'{checker}-checker.sh'
+    return subprocess.run(['bash', str(script), '--staged'], cwd=repo, env=env, text=True, capture_output=True)
+
+
+@pytest.mark.parametrize('case', [
+    ('redaction', 'docs/note.md', 'New — copy.\n', 'EM_DASH'),
+    ('craftsmanship', 'source.py', BAD_FUNCTION, 'PARAM_COUNT'),
+])
+def test_direct_staged_reads_the_same_blob_as_the_hook(repo, case):
+    checker, filename, bad, marker = case
+    path = _stage(repo, filename, 'first\n', bad)
+    path.write_text('Different local draft\n')
+    for result in (_direct(repo, checker), run(repo)):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert marker in result.stdout
+    assert path.read_text() == 'Different local draft\n'
+
+
+@pytest.mark.parametrize('color', ['always', 'never'])
+def test_two_line_replacement_started_at_line_two(repo, color):
+    git(repo, 'config', 'color.diff', color)
+    _stage(repo, 'docs/section.md', 'One\nTwo\nThree\n', 'One\nDeux\nLast — line.\n')
+    for result in (_direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.stdout.count('EM_DASH') == 1
+
+
+def test_deleting_a_paragraph_does_not_change_the_previous_sentence(repo):
+    _stage(repo, 'README.md', 'Title\nOld — line.\nRemove me.\n', 'Title\nOld — line.\n')
+    for result in (_direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'EM_DASH' not in result.stdout
+
+
+def test_removing_code_fences_exposes_the_example_as_prose(repo):
+    phrase = 'A — sentence.\nAnother example.\n'
+    _stage(repo, 'README.md', 'Title\n```\n' + phrase + '```\n', 'Title\n' + phrase)
+    for result in (_direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert 'EM_DASH' in result.stdout
+
+
+def test_new_outer_block_changes_the_depth_of_existing_inner_lines(repo):
+    body = 'if (one) {\nif (two) {\nif (three) {\nact();\n}\n}\n}\n'
+    _stage(repo, 'source.js', body, 'function wrap() {\n' + body + '}\n')
+    result = _direct(repo, 'craftsmanship')
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert 'NESTING_TOO_DEEP' in result.stdout
+
+
+def test_staged_text_without_text_hunks_is_measured_in_full(repo):
+    (repo / '.gitattributes').write_text('*.py -diff\n')
+    git(repo, 'add', '.gitattributes')
+    _stage(repo, 'file.py', 'value = 1\n', BAD_FUNCTION)
+    for result in (_direct(repo, 'craftsmanship'), run(repo)):
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert 'PARAM_COUNT' in result.stdout
+
+
+def test_copy_filename_delimiters_preserve_earlier_copy_as_unmodified(repo):
+    _stage(repo, 'docs/section; 50%.md', 'Old — note.\nOne\n', 'Old — note.\nTwo\n')
+    for result in (_direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'EM_DASH' not in result.stdout
+
+
+def test_an_index_edit_while_reading_ranges_requests_a_retry(repo, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('staged_checks', RUNNER)
+    checks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checks)
+    path = _stage(repo, 'README.md', 'First draft.\n', 'Second draft.\n')
+    read_ranges = checks._ranges
+
+    def stage_next_draft(*args):
+        ranges = read_ranges(*args)
+        path.write_text('Third draft.\n')
+        git(repo, 'add', '--', 'README.md')
+        return ranges
+
+    monkeypatch.setattr(checks, '_ranges', stage_next_draft)
+    with pytest.raises(ValueError, match='Index changed during snapshot'):
+        checks.freeze(repo, checks.environment())

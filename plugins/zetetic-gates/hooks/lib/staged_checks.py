@@ -7,10 +7,13 @@ redaction-checker.sh; --files applies their existing path filters.
 """
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 import tempfile
 
+CHECKERS = ('craftsmanship-checker.sh', 'redaction-checker.sh')
+HUNK = re.compile(rb'^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@[^\n]*\n', re.MULTILINE)
 CONFIGS = ('.craftsmanship.conf', '.claude/craftsmanship.conf', '.zetetic.conf')
 REGULAR_MODES = {'100644', '100755'}  # gitformat-index: regular file modes.
 
@@ -47,53 +50,60 @@ def _entries(raw):
     return entries
 
 
-def diff_ranges(repo, env):
-    """ZETETIC_DIFF_RANGES for the staged content: '<path>:<a>-<b>,...;<path>:...'
+def _scope(raw):
+    """New-line spans by checker. Missing hunk evidence means a full check.
 
-    The checkers run against FROZEN INDEX BLOBS materialized into a disposable
-    repository, where `git diff --cached` compares nothing, so the changed line
-    ranges can only be computed here, against the real index, and handed over in
-    the environment. They are what keeps a commit gate answerable for the
-    commit: a finding outside these ranges is pre-existing and is not attributed
-    to it. tools/lib/diff-scope.sh holds the format and the reporting rule.
-
-    `-U0` so a hunk header names exactly the changed lines.
-
-    The file list comes from `--name-only -z`, which is authoritative and cannot
-    be spoofed by file CONTENT, and hunks are read one diff per file. Parsing
-    `+++ b/` headers out of a combined diff was a real false negative: an ADDED
-    line reading `++ b/ignored` opened a bogus record and the real file's later
-    hunks were credited to it, suppressing its findings.
-
-    A pure deletion (`+n,0`) records no added line, yet can still create a
-    violation -- deleting a `def` line merges two functions into one over-long
-    one -- so the deletion SITE is recorded as a point range.
+    Structural spans include the deletion site: removing a boundary can join
+    two functions. Prose excludes deletion points, but the lines between edits
+    which change code-fence parity must be reclassified by the prose scanner.
     """
-    head = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', 'HEAD'],
-                          env=env, capture_output=True)
-    ref = [head.stdout.decode().strip()] if head.returncode == 0 else []
-    listing = git(repo, ['diff', '--cached', '--name-only', '-z',
-                         '--diff-filter=ACMR', *ref, '--'], env)
-    records = []
-    for raw_name in listing.split(b'\0'):
-        if not raw_name:
+    parts = HUNK.split(raw)
+    if len(parts) == 1:
+        return None
+    structure, prose = [], []
+    reclassify = None
+    for i in range(1, len(parts), 3):
+        start, length, body = parts[i:i + 3]
+        start, length = int(start), int(length or b'1')
+        if length:
+            span = f'{start}-{start + length - 1}'
+            structure.append(span)
+            prose.append(span)
+        else:
+            point = max(1, start)
+            structure.append(f'{point}-{point}')
+        fences = sum(line.startswith((b'+```', b'-```')) for line in body.split(b'\n'))
+        if fences % 2 == 0:
             continue
-        name = os.fsdecode(raw_name)
-        spans = []
-        raw = git(repo, ['diff', '--cached', '-U0', '--diff-filter=ACMR',
-                         *ref, '--', name], env)
-        for line in raw.decode(errors='replace').splitlines():
-            if not line.startswith('@@ '):
-                continue
-            added = line.split('+', 1)[1].split(' ', 1)[0].split('@@', 1)[0]
-            start, _, count = added.partition(',')
-            start, length = int(start), int(count) if count else 1
-            if length:
-                spans.append(f'{start}-{start + length - 1}')
-            elif start:
-                spans.append(f'{start}-{start}')   # deletion site
-        records.append([name, spans])
-    return ';'.join(f'{name}:{",".join(spans)}' for name, spans in records)
+        if reclassify is None:
+            reclassify = start + (length or 1)
+            continue
+        end = start - int(bool(length))
+        if reclassify <= end:
+            prose.append(f'{reclassify}-{end}')
+        reclassify = None
+    if reclassify is not None:
+        prose.append(f'{reclassify}-')  # through the end of the document
+    return structure, prose
+
+
+def _ranges(repo, env, ref, names):
+    """Compute each diff once, using the same HEAD and index window as freeze.
+
+    Each record uses a literal path, escaped as in tools/lib/diff-scope.sh.
+    Absence of a record means no reliable scope: report the entire file.
+    """
+    records = {checker: [] for checker in CHECKERS}
+    for name in names:
+        raw = git(repo, ['--literal-pathspecs', 'diff', '--cached', '--no-color', '--no-ext-diff',
+                         '--no-textconv', '-U0', '--diff-filter=ACMR', *ref, '--', name], env)
+        scopes = _scope(raw)
+        if scopes is None:
+            continue
+        key = name.replace('%', '%25').replace(':', '%3A').replace(';', '%3B')
+        for checker, spans in zip(CHECKERS, scopes):
+            records[checker].append(f'{key}:{",".join(spans)}')
+    return {checker: ';'.join(rows) for checker, rows in records.items()}
 
 
 def freeze(repo, env):
@@ -104,10 +114,12 @@ def freeze(repo, env):
     ref = [head.stdout.decode().strip()] if head.returncode == 0 else []
     changed = git(repo, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR',
                          *ref, '--'], env)
+    names = [os.fsdecode(p) for p in changed.split(b'\0') if p]
+    ranges = _ranges(repo, env, ref, names)
     after = git(repo, ['ls-files', '--stage', '-z'], env)
     if before != after:
         raise ValueError('Index changed during snapshot; rerun the gate')
-    return _entries(before), [os.fsdecode(p) for p in changed.split(b'\0') if p]
+    return (_entries(before), names), ranges
 
 
 def _materialize(repo, snapshot, selection, env):
@@ -129,11 +141,14 @@ def _materialize(repo, snapshot, selection, env):
     return [name for name in changed if entries.get(name, ('',))[0] in REGULAR_MODES]
 
 
-def _check(plugin, snapshot, names, env):
+def _check(plugin, snapshot, names, scopes):
+    env = environment()
+    env['ZETETIC_DIFF_ROOT'] = str(snapshot)
     if not names:
         return 0
     status = 0
-    for script in ('craftsmanship-checker.sh', 'redaction-checker.sh'):
+    for script, ranges in scopes.items():
+        env['ZETETIC_DIFF_RANGES'] = ranges
         path = plugin / 'tools' / script
         if not path.is_file():
             raise ValueError(f'Missing checker: {path}')
@@ -146,31 +161,26 @@ def _check(plugin, snapshot, names, env):
     return status
 
 
-def check_staged(plugin, repo):
+def check_staged(plugin, repo, checker=None):
     env = environment()
     repo = Path(git(repo, ['rev-parse', '--show-toplevel'], env).decode().strip())
-    selection = freeze(repo, env)
-    # Scope the checkers' REPORTING to the lines this commit changed. Set
-    # unconditionally, so an empty value means "nothing changed" rather than
-    # "scoping off" — the checkers distinguish the two.
-    env['ZETETIC_DIFF_RANGES'] = diff_ranges(repo, env)
+    selection, scopes = freeze(repo, env)
+    if checker is not None:
+        if checker not in CHECKERS:
+            raise ValueError(f'Unknown staged checker: {checker}')
+        scopes = {checker: scopes[checker]}
     with tempfile.TemporaryDirectory(prefix='zetetic-index-') as directory:
         snapshot = Path(directory)
-        # The root the recorded paths are relative to. The checkers run with
-        # cwd=snapshot on relative names, so this is only the fallback that lets
-        # an absolute path resolve to the same form by EXACT match rather than
-        # by a suffix match, which could collide (a/x.py vs z/a/x.py).
-        env['ZETETIC_DIFF_ROOT'] = str(snapshot)
         git(snapshot, ['init', '-q', '--template='], env)
         names = _materialize(repo, snapshot, selection, env)
-        return _check(plugin, snapshot, names, env)
+        return _check(plugin, snapshot, names, scopes)
 
 
 def main():
     try:
-        if len(sys.argv) != 3:
-            raise ValueError('usage: staged_checks.py PLUGIN_ROOT TARGET_REPO')
-        return check_staged(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        if len(sys.argv) not in (3, 4):
+            raise ValueError('usage: staged_checks.py PLUGIN_ROOT TARGET_REPO [CHECKER]')
+        return check_staged(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), *sys.argv[3:])
     except (OSError, ValueError) as exc:
         print(f'Staged checks: {exc}', file=sys.stderr)
         return 2

@@ -52,6 +52,13 @@
 
 set -euo pipefail
 
+CRAFT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$CRAFT_SELF_DIR/lib/diff-scope.sh"
+if [[ "${1:-}" == "--staged" ]]; then
+  ds_staged craftsmanship-checker.sh
+fi
+
 # ── Defaults (thresholds) ──────────────────────────────────────────────
 # source: rules/coding-standards.md §4 (Martin 2008, Clean Code Ch.3 & Ch.10).
 # A committed .craftsmanship.conf overrides any of these (fully tunable).
@@ -149,7 +156,6 @@ case "$CRAFTSMANSHIP_PROFILE" in
 esac
 
 # ── Source detector library ────────────────────────────────────────────
-CRAFT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRAFT_LIB="$CRAFT_SELF_DIR/lib/craftsmanship-detectors.sh"
 if [[ ! -f "$CRAFT_LIB" ]]; then
   echo "ERROR: detector library not found at $CRAFT_LIB" >&2
@@ -162,21 +168,12 @@ source "$CRAFT_LIB"
 # is the only correct way to size a function — and only the REPORTING decision
 # narrows: in --staged mode a finding is reported when its span intersects a
 # line the commit changed. See tools/lib/diff-scope.sh for the contract.
-CRAFT_DIFF_SCOPE_LIB="$CRAFT_SELF_DIR/lib/diff-scope.sh"
-if [[ ! -f "$CRAFT_DIFF_SCOPE_LIB" ]]; then
-  echo "ERROR: diff-scope library not found at $CRAFT_DIFF_SCOPE_LIB" >&2
-  exit 2
-fi
-# shellcheck disable=SC1090
-source "$CRAFT_DIFF_SCOPE_LIB"
-
 # ── Argument parsing (first-positional dispatch) ───────────────────────
 MODE=""
 FILES=()
 case "${1:-}" in
-  --staged) MODE="staged" ;;
   --files)  MODE="files"; shift; FILES=("$@") ;;
-  --full)   MODE="full" ;;
+  --full)   unset ZETETIC_DIFF_RANGES; MODE="full" ;;
   # POSIX bracket class instead of GNU '\?': BSD/macOS sed treats '\?' literally,
   # which silently prints an empty help. '[[:space:]]*' works on both seds.
   *) sed -n '2,/^$/s/^#[[:space:]]*//p' "$0"; exit 2 ;;
@@ -211,18 +208,7 @@ should_skip_file() {
 }
 
 # ── File discovery ─────────────────────────────────────────────────────
-# CRITICAL (audit C1-5): structural rules need WHOLE-FILE context. For --staged
-# we derive the changed-FILE set and re-read each in full — scoring from staged
-# added-lines in isolation would silently disable detectors 1-5 in the commit gate.
-collect_files_staged() {
-  local file root; root="$(craft_repo_root)"
-  while IFS= read -r file; do
-    [[ -z "$file" ]] && continue
-    should_skip_file "$file" && continue
-    [[ -f "$root/$file" ]] && echo "$root/$file"
-  done < <(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)
-}
-
+# Staged names refer to whole index blobs materialized by staged_checks.py.
 collect_files_named() {
   local file
   for file in "${FILES[@]}"; do
@@ -363,12 +349,6 @@ craft_consume() {
 
 # ── Main ───────────────────────────────────────────────────────────────
 case "$MODE" in
-  staged) COLLECT=collect_files_staged
-          # The commit gate judges the commit. Compute the changed ranges from
-          # the index unless the caller already supplied them — hooks/lib/
-          # staged_checks.py does, because it checks frozen blobs in a
-          # disposable repository where `git diff --cached` compares nothing.
-          ds_scoped || ds_ranges_from_index "$(craft_repo_root)" ;;
   files)  COLLECT=collect_files_named ;;
   full)   COLLECT=collect_files_full ;;
 esac

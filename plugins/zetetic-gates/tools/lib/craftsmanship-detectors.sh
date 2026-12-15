@@ -95,8 +95,10 @@ craft_nest_brace() {
       return out
     }
     { code=strip($0); o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code)
+      # A new outer block can raise the depth of unmodified inner lines.
+      if(depth==0 && o>c) opening=NR
       depth+=o-c; if(depth<0) depth=0
-      if(depth>max){ s=$0; gsub(/\t/," ",s); printf "%d\t%d\t%s\n", NR, depth, s } }
+      if(depth>max){ s=$0; gsub(/\t/," ",s); printf "%d\t%d\t%d\t%s\n", NR, depth, opening, s } }
   ' "$f" 2>/dev/null | craft_replay_nest "$f" "$max" "block depth" "SEV_NESTING_BRACE"
 }
 
@@ -109,19 +111,19 @@ craft_nest_python() {
     { line=$0; gsub(/\t/,"    ",line); if(line ~ /^[[:space:]]*(#|$)/) next
       match(line,/^ */); units=int(RLENGTH/4)
       if(units>max && line ~ /^[[:space:]]*(if|elif|else|for|while|with|try|except|def|class|match|case)[[:space:](:]/)
-        { printf "%d\t%d\t%s\n", NR, units, line } }
+        { printf "%d\t%d\t%d\t%s\n", NR, units, NR, line } }
   ' "$f" 2>/dev/null | craft_replay_nest "$f" "$max" "indent depth" "SEV_NESTING_TOO_DEEP"
 }
 
-# Shared: turn "line<TAB>depth<TAB>snippet" rows into NESTING findings. The SEV
+# Shared: turn "line<TAB>depth<TAB>opening<TAB>snippet" rows into NESTING findings. The SEV
 # var name ($4) differs by language: python indent-depth is sound (BLOCK), while
 # brace-depth is heuristic (SEV_NESTING_BRACE, ADVISE by default) — see §4.5.
 craft_replay_nest() {
-  local f="$1" max="$2" kind="$3" sevvar="${4:-SEV_NESTING_TOO_DEEP}" ln depth snip
-  while IFS=$'\t' read -r ln depth snip; do
+  local f="$1" max="$2" kind="$3" sevvar="${4:-SEV_NESTING_TOO_DEEP}" ln depth opening snip
+  while IFS=$'\t' read -r ln depth opening snip; do
     [[ -z "$ln" ]] && continue
     craft_emit "NESTING_TOO_DEEP" "$sevvar" "$f" "$ln" \
-      "$snip" "$kind $depth (max $max)"
+      "$snip" "$kind $depth (max $max)" "$opening"
   done
 }
 
