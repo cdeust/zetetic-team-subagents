@@ -49,13 +49,24 @@ def _entries(raw):
         if stage != '0':
             raise ValueError('Unmerged index cannot be checked')
         path = os.fsdecode(raw_path)
-        if CONTROL_BYTE.search(raw_path):
-            raise InvalidIndexPath(f'Index path contains a control character: {path!r}')
         parts = PurePosixPath(path).parts
         if not parts or '..' in parts or '.git' in parts or path.startswith('/'):
             raise ValueError(f'Unsafe index path: {path!r}')
         entries[path] = (mode, oid)
     return entries
+
+
+def _staged_names(raw):
+    """Check only paths passed from the snapshot to the checkers."""
+    names = []
+    for path in raw.split(b'\0'):
+        if not path:
+            continue
+        name = os.fsdecode(path)
+        if CONTROL_BYTE.search(path):
+            raise InvalidIndexPath(f'Index path contains a control character: {name!r}')
+        names.append(name)
+    return names
 
 
 def _scope(raw):
@@ -145,7 +156,7 @@ def _selection(repo, env):
     ref = [head.stdout.decode().strip()] if head.returncode == 0 else []
     changed = git(repo, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR',
                          *ref, '--'], env)
-    names = [os.fsdecode(p) for p in changed.split(b'\0') if p]
+    names = _staged_names(changed)
     return entries, parsed, names, _ranges(repo, env, ref, names)
 
 

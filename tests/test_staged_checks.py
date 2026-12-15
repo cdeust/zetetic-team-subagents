@@ -278,13 +278,22 @@ def test_linked_worktree_uses_its_own_index(repo, tmp_path_factory):
     assert run(linked).returncode == 1
 
 
-def test_index_record_rejects_control_bytes_but_keeps_space_and_unicode(checks):
-    metadata = b'100644 ' + b'0' * 40 + b' 0\t'
+def test_unmodified_tracked_name_does_not_block_unrelated_change(repo):
+    filename = 'Icon\r'
+    (repo / filename).write_text('Unused by staged checks.\n')
+    git(repo, 'add', '--', filename)
+    _stage(repo, 'README.md', 'First draft.\n', 'Second draft.\n')
+
+    for result in (_direct(repo, 'craftsmanship'), _direct(repo, 'redaction'), run(repo)):
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_changed_names_reject_control_bytes_but_keep_space_and_unicode(checks):
     good = 'docs/section é.md'
-    assert list(checks._entries(metadata + os.fsencode(good) + b'\0')) == [good]
+    assert checks._staged_names(os.fsencode(good) + b'\0') == [good]
     for delimiter in (b'\t', b'\n', b'\r', b'\x1f', b'\x7f'):
         with pytest.raises(checks.InvalidIndexPath, match='control character'):
-            checks._entries(metadata + b'notes' + delimiter + b'backup.md\0')
+            checks._staged_names(b'notes' + delimiter + b'backup.md\0')
 
 
 def test_unsupported_staged_path_is_reported_as_blocking(checks, monkeypatch, capsys):
@@ -306,6 +315,9 @@ def test_unsupported_staged_path_is_reported_as_blocking(checks, monkeypatch, ca
     ('8-12', 'unknown', '10', 0),
     ('unknown-12', '1', '1', 0),
     ('8-12-20', '1', '1', 0),
+    ('8', '1', '1', 0),
+    ('8-12', '1', 'unknown', 0),
+    ('8-12', '1000000000', '1000000000', 0),
     ('12-8', '1', '1', 0),
 ])
 def test_span_attribution_requires_valid_decimal_bounds(span, start, end, status):
