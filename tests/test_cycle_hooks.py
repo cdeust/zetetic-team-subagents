@@ -87,6 +87,7 @@ def test_a_task_whose_worktree_is_gone_is_told_how_to_close_it_as_disposed(fire,
     _, out, _ = fire(gate_hook, stop_event(repo, transcript))
     reason = json.loads(out)["reason"]
     assert "close-disposed gone0000task --url <pull request>" in reason
+    assert "close-disposed gone0000task --sha <merged commit>" in reason
     assert "close-disposed live0000task" not in reason  # its first edited path still exists
     assert "close-disposed relative0task" not in reason
     assert "close-disposed norepo00task" not in reason
