@@ -16,7 +16,7 @@ Evidence is hybrid. The transcript proves what a tool call proves (recall,
 Read/Grep, the edit, the check command, a review, remember: ``cycle_evidence.py``).
 The rest is DECLARED here with a checkable reference: the check command
 (stage 0, then matched against a green run of it in the transcript), a commit
-sha resolvable in the repository, a GitHub pull-request or issue URL, or a
+sha resolvable in the repository, a pull-request or issue URL, or a
 positive Cortex memory id. Only the benchmark may be declared not applicable,
 with the reason recorded.
 
@@ -59,38 +59,15 @@ import argparse
 import datetime as dt
 import json
 import os
-import re
 import sys
 import uuid
 from typing import Dict, Iterable, List, Optional
 
+from cycle_references import DECLARABLE, SHA, DeclareRefused, check_forge_url, kind_and_ref
 from gates_jsonl import LedgerError, LockTimeout, append_row, git, ledger_path as _ledger_path, locked, now_iso, read_rows
 
 LEDGER_NAME = "cycles.jsonl"
-# Stages a declaration may prove, with the reference kinds each accepts.
-# source: owner decision 4 (2026-10-13): "a declaration with a checkable ref
-# (sha, PR URL, memory id)"; the check is a command by engineering-loop step 0.
-DECLARABLE = {"check": ("command",), "refine": ("sha", "url", "memory"),
-              "benchmark": ("sha", "url", "memory", "n/a")}
-# A pull-request or issue URL of SOME forge: host (with optional port),
-# owner/repo, the kind segment and a number. GitHub spells a pull request
-# ``pull``, Gitea ``pulls``, GitLab ``merge_requests``. The host is deliberately
-# NOT pinned here: a pattern match only proves the string's shape. What proves
-# the URL names THIS repository's forge is ``_check_pull_request``, which binds
-# host and owner/repo to the configured origin remote.
-_URL = re.compile(r"^https?://(?P<host>[\w.-]+(?::\d+)?)/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)"
-                  r"/(?P<kind>pulls?|issues|merge_requests)/\d+/?$")
-_SHA = re.compile(r"^[0-9a-f]{7,40}$")
-# The repository an origin URL names, on any host: http(s) (with or without
-# a userinfo prefix), scp-like ``git@host:o/r.git`` and ``ssh://git@host/o/r``.
-_REMOTE = re.compile(r"(?:https?://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|(?:[^@/:]+@))"
-                     r"(?P<host>[\w.-]+(?::\d+)?)[:/]"
-                     r"(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?/?$")
 MAIN_AGENT = "main"
-
-
-class DeclareRefused(Exception):
-    """A declaration that does not meet the evidence contract."""
 
 
 def ledger_path(cwd: str) -> str:
@@ -205,23 +182,6 @@ def declarations(rows: List[Dict], task_id: str) -> Dict[str, Dict]:
     return {r["stage"]: r for r in rows if r.get("declare") == task_id and r.get("stage") in DECLARABLE}
 
 
-def _kind_and_ref(cwd: str, stage: str, ref: Dict) -> tuple:
-    """The single (kind, value) given, checked; DeclareRefused otherwise."""
-    given = [(k, v) for k, v in ref.items() if v not in (None, "")]
-    if len(given) != 1:
-        raise DeclareRefused("give exactly one of --command, --sha, --url, --memory-id, --not-applicable")
-    kind, value = given[0]
-    if kind not in DECLARABLE[stage]:
-        raise DeclareRefused(f"stage {stage} accepts {', '.join(DECLARABLE[stage])}, not {kind}")
-    if kind == "sha" and not (_SHA.match(value) and git(cwd, "cat-file", "-e", f"{value}^{{commit}}").returncode == 0):
-        raise DeclareRefused(f"{value!r} is not a commit of the repository at {cwd}")
-    if kind == "url" and not _URL.match(value):
-        raise DeclareRefused(f"{value!r} is not a pull-request or issue URL")
-    if kind == "memory" and not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
-        raise DeclareRefused("--memory-id must be the positive integer Cortex `remember` returned")
-    return kind, value.strip() if isinstance(value, str) else value
-
-
 def declare(cwd: str, task_id: str, stage: str, ref: Dict) -> Dict:
     """Append a declaration for an open task to the ledger of ``cwd``'s
     repository. Refuses (DeclareRefused) on an unknown or closed task, an
@@ -232,7 +192,7 @@ def declare(cwd: str, task_id: str, stage: str, ref: Dict) -> Dict:
                              f"declarable: {', '.join(DECLARABLE)}")
     if not any(r.get("open") == task_id for r in open_tasks(read_rows(path))):
         raise DeclareRefused(f"no open task {task_id} in {path}")
-    kind, value = _kind_and_ref(cwd, stage, ref)
+    kind, value = kind_and_ref(cwd, stage, ref)
     row = {"declare": task_id, "stage": stage, "kind": kind, "ref": value, "time": now_iso()}
     append_row(path, row)
     return row
@@ -271,33 +231,6 @@ def _open_task_row(path: str, task_id: str) -> Dict:
     return task
 
 
-def _origin_repo(cwd: str) -> tuple:
-    """(host, owner, repository), lower case (forge host and repository names are
-    case-insensitive), of the repository the origin remote points at, on whatever
-    host that is; DeclareRefused when origin is absent or unparseable."""
-    remote = git(cwd, "remote", "get-url", "origin")
-    match = _REMOTE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
-    if match is None:
-        raise DeclareRefused(f"the repository at {cwd} has no origin remote to bind a pull request to")
-    return match["host"].lower(), match["owner"].lower(), match["repo"].lower()
-
-
-def _check_pull_request(cwd: str, url: str) -> None:
-    """``url`` is, in full (no trailing newline), a pull request of origin.
-
-    The accepted host is origin's own, not github.com: the forge is whatever the
-    repository is actually hosted on. Binding host AND owner/repo to origin is
-    what makes the URL evidence about THIS repository rather than any URL that
-    happens to match the shape."""
-    match = _URL.fullmatch(url) if isinstance(url, str) else None
-    if match is None or match["kind"] == "issues":
-        raise DeclareRefused(f"{url!r} is not a pull-request URL")
-    origin = _origin_repo(cwd)
-    if (match["host"].lower(), match["owner"].lower(), match["repo"].lower()) != origin:
-        raise DeclareRefused(f"{url} is not a pull request of origin "
-                             f"({origin[0]}/{origin[1]}/{origin[2]})")
-
-
 def _origin_default_branch(cwd: str) -> str:
     """The ref of origin's default branch, from ``refs/remotes/origin/HEAD``;
     DeclareRefused when the clone does not record one (``git remote set-head
@@ -305,7 +238,7 @@ def _origin_default_branch(cwd: str) -> str:
     accept a commit that is merged nowhere."""
     head = git(cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
     ref = head.stdout.strip() if head.returncode == 0 else ""
-    if not ref:
+    if not ref.startswith("refs/remotes/origin/"):
         raise DeclareRefused(f"the repository at {cwd} records no default branch for origin "
                              "(run `git remote set-head origin --auto`), so a sha alone cannot be "
                              "checked against it; give --url as well")
@@ -369,7 +302,7 @@ def _check_task_commit(cwd: str, sha: str, task: Dict) -> str:
     the file the task first edited. Condition 3 binds the commit to the task:
     a sibling session's unrelated pushed commit fails it."""
     resolved = git(cwd, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}") \
-        if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+        if isinstance(sha, str) and SHA.fullmatch(sha) else None
     if resolved is None or resolved.returncode != 0:
         raise DeclareRefused(f"{sha!r} is not a commit of the repository at {cwd}")
     full = resolved.stdout.strip()
@@ -426,7 +359,7 @@ def close_disposed(cwd: str, task_id: str, url: Optional[str], sha: str) -> Dict
         raise DeclareRefused(f"the worktree of {task_id} is not proven gone (repo {task.get('repo')!r}, "
                              f"first path {task.get('first_path')!r}); prove its stages instead")
     if url is not None:
-        _check_pull_request(cwd, url)
+        check_forge_url(cwd, url)
     full = _check_task_commit(cwd, sha, task)
     if url is None:
         _merged_into_default_branch(cwd, full)
@@ -476,11 +409,11 @@ def _build_parser() -> argparse.ArgumentParser:
     dec.add_argument("--stage", required=True, choices=sorted(DECLARABLE))
     dec.add_argument("--command", dest="ref_command", help="stage check: the command that proves the task")
     dec.add_argument("--sha", help="a commit of this repository")
-    dec.add_argument("--url", help="a GitHub pull-request or issue URL")
+    dec.add_argument("--url", help="a pull-request or issue URL")
     dec.add_argument("--memory-id", type=int, help="the id Cortex `remember` returned")
     dec.add_argument("--not-applicable", dest="na", help="stage benchmark: why nothing is measurable")
     dis = sub.add_parser("close-disposed",
-                         help="close a task whose worktree was removed after its push, on its PR and pushed commit")
+                         help="close a removed worktree on a pushed commit and PR, or on its merged commit")
     dis.add_argument("task_id")
     dis.add_argument("--url", help="optional: the pull request of origin that carries the task's work. "
                                    "Without it the commit must be merged into origin's default branch")

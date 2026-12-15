@@ -488,3 +488,67 @@ def test_close_disposed_refuses_a_sha_the_default_branch_does_not_reach(path, gi
     sha = pushed_work(gitea, task)  # on origin/feature only, never merged
     with pytest.raises(cl.DeclareRefused, match="default branch"):
         cl.close_disposed(str(gitea), task["open"], None, sha)
+
+
+@pytest.mark.parametrize("forge", [
+    ("https://forge.example/acme/widget.git", "https://forge.example:443/acme/widget/pulls/34"),
+    ("https://forge.example:443/acme/widget.git", "https://forge.example/acme/widget/pulls/34"),
+    ("http://forge.example/acme/widget.git", "http://forge.example:80/acme/widget/pulls/34"),
+    ("git@gitlab.example:acme/widget.git", "https://gitlab.example/acme/widget/-/merge_requests/34"),
+    ("https://gitlab.example/acme/sub/team/widget.git", "https://gitlab.example/acme/sub/team/widget/-/merge_requests/34"),
+    ("ssh://git@forge.example:2222/acme/widget.git", "https://forge.example/acme/widget/pulls/34"),
+])
+def test_close_with_the_web_url_of_the_configured_forge(path, origin, tmp_path, forge):
+    remote, url = forge
+    git_in(origin, "remote", "set-url", "origin", remote)
+    task = gone_task(path, tmp_path)
+    sha = pushed_work(origin, task)
+    assert cl.close_disposed(str(origin), task["open"], url, sha)["disposed"] == {"url": url, "sha": sha}
+
+
+def test_declare_accepts_a_gitlab_subgroup_issue(path, origin):
+    git_in(origin, "remote", "set-url", "origin", "git@gitlab.example:acme/team/widget.git")
+    task = cl.open_task(path, opener(origin))[0]
+    issue = "https://gitlab.example/acme/team/widget/-/issues/51"
+    row = cl.declare(str(origin), task["open"], "refine", {"url": issue})
+    assert (row["kind"], row["ref"]) == ("url", issue)
+
+
+@pytest.mark.parametrize("other", [
+    "http://gitea.example:4000/acme/widget/pulls/34",
+    "http://gitea.example:3000/acme/team/widget/pulls/34",
+    "http://gitea.example:3000/acme/widget/-/issues/34",
+])
+def test_closing_still_requires_a_pull_request_of_the_same_web_origin(path, gitea, tmp_path, other):
+    task = gone_task(path, tmp_path)
+    sha = pushed_work(gitea, task)
+    before = gates_jsonl.read_rows(path)
+    with pytest.raises(cl.DeclareRefused, match="pull.request"):
+        cl.close_disposed(str(gitea), task["open"], other, sha)
+    assert gates_jsonl.read_rows(path) == before
+
+
+def test_sha_only_close_needs_the_recorded_origin_default_branch(path, gitea, tmp_path):
+    task = gone_task(path, tmp_path)
+    sha = pushed_work(gitea, task)
+    git_in(gitea, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    with pytest.raises(cl.DeclareRefused, match="default branch"):
+        cl.close_disposed(str(gitea), task["open"], None, sha)
+    assert cl.open_tasks(gates_jsonl.read_rows(path)) == [task]
+
+
+def test_declare_checks_non_github_references_against_the_forge(path, gitea):
+    task = cl.open_task(path, opener(gitea))[0]
+    with pytest.raises(cl.DeclareRefused, match="not a reference of origin"):
+        cl.declare(str(gitea), task["open"], "refine", {"url": "https://other.example/acme/widget/pulls/34"})
+    assert cl.declarations(gates_jsonl.read_rows(path), task["open"]) == {}
+
+
+@pytest.mark.parametrize("web", ["http://forge.example", "http://forge.example:443", "https://forge.example:80"])
+def test_distinct_web_origins_do_not_describe_the_same_pull_request(path, origin, tmp_path, web):
+    git_in(origin, "remote", "set-url", "origin", "https://forge.example/acme/widget.git")
+    task = gone_task(path, tmp_path)
+    sha = pushed_work(origin, task)
+    with pytest.raises(cl.DeclareRefused, match="not a pull request of origin"):
+        cl.close_disposed(str(origin), task["open"], web + "/acme/widget/pulls/34", sha)
+    assert cl.open_tasks(gates_jsonl.read_rows(path)) == [task]
