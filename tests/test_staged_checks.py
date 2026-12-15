@@ -176,11 +176,16 @@ def test_copy_filename_delimiters_preserve_earlier_copy_as_unmodified(repo):
         assert 'EM_DASH' not in result.stdout
 
 
-def test_an_index_edit_while_reading_ranges_requests_a_retry(repo, monkeypatch):
+@pytest.fixture
+def checks():
     import importlib.util
     spec = importlib.util.spec_from_file_location('staged_checks', RUNNER)
     checks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checks)
+    return checks
+
+
+def test_an_index_edit_while_reading_ranges_requests_a_retry(repo, monkeypatch, checks):
     path = _stage(repo, 'README.md', 'First draft.\n', 'Second draft.\n')
     read_ranges = checks._ranges
 
@@ -203,3 +208,71 @@ def test_inter_hunk_context_does_not_attribute_unchanged_copy(repo):
     for result in (_direct(repo, 'redaction'), run(repo)):
         assert result.returncode == 0, result.stdout + result.stderr
         assert 'EM_DASH' not in result.stdout
+
+
+def test_range_reader_uses_one_private_index_even_during_a_new_edit(repo, monkeypatch, checks):
+    path = _stage(repo, 'README.md', 'First\nSecond\n', 'First\nNew second\n')
+    source = repo / '.git' / 'index'
+    draft = source.read_bytes()
+    active = []
+    read = checks.git
+
+    def observe(root, args, env):
+        if '--cached' in args:
+            private = Path(env['GIT_INDEX_FILE'])
+            assert private != source and private.read_bytes() == draft
+            active.append(private)
+        return read(root, args, env)
+
+    ranges = checks._ranges
+
+    def stage_during_read(*args):
+        path.write_text('New first\nSecond\n')
+        git(repo, 'add', '--', 'README.md')
+        try:
+            return ranges(*args)
+        finally:
+            path.write_text('First\nNew second\n')
+            git(repo, 'add', '--', 'README.md')
+
+    monkeypatch.setattr(checks, 'git', observe)
+    monkeypatch.setattr(checks, '_ranges', stage_during_read)
+    env = checks.environment()
+    _, scopes = checks.freeze(repo, env)
+    assert set(scopes.values()) == {'README.md:2-2'}
+    assert len(active) == 2 and active[0] == active[1]
+    assert not active[0].exists() and 'GIT_INDEX_FILE' not in env
+
+
+def test_alternate_index_is_used_only_for_the_source_repo(repo, monkeypatch, checks):
+    path = _stage(repo, 'README.md', 'First\n', 'Second\n')
+    original = (repo / '.git' / 'index').read_bytes()
+    alternate = repo / 'alternate index'
+    alternate.write_bytes(original)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv('GIT_INDEX_FILE', alternate.name)
+    monkeypatch.setenv('ZETETIC_PROFILE', 'strict')
+    path.write_text('Alternate — copy.\n', encoding='utf-8')
+    git(repo, 'add', '--', 'README.md')
+    path.write_text('Unstaged copy.\n')
+    read = checks.git
+
+    def observe(root, args, env):
+        if root != repo or 'cat-file' in args:
+            assert 'GIT_INDEX_FILE' not in env
+        return read(root, args, env)
+
+    monkeypatch.setattr(checks, 'git', observe)
+    assert checks.check_staged(ROOT, repo) == 1
+    assert (repo / '.git' / 'index').read_bytes() == original
+    assert path.read_text() == 'Unstaged copy.\n'
+
+
+def test_linked_worktree_uses_its_own_index(repo, tmp_path_factory):
+    _stage(repo, 'README.md', 'First\n', 'Second\n')
+    linked = tmp_path_factory.mktemp('worktrees') / 'linked'
+    git(repo, 'worktree', 'add', '--detach', str(linked), 'HEAD')
+    (linked / 'README.md').write_text('Worktree — copy.\n', encoding='utf-8')
+    git(linked, 'add', '--', 'README.md')
+    assert run(repo).returncode == 0
+    assert run(linked).returncode == 1

@@ -8,6 +8,7 @@ redaction-checker.sh; --files applies their existing path filters.
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,20 +108,52 @@ def _ranges(repo, env, ref, names):
     return {checker: ';'.join(rows) for checker, rows in records.items()}
 
 
-def freeze(repo, env):
-    """Capture stable paths/object IDs; concurrent index edits require a retry."""
-    before = git(repo, ['ls-files', '--stage', '-z'], env)
+def _source_index(repo, env):
+    """Ask Git for this worktree's index. Resolve a caller-supplied path
+    before Git changes directories; do not put it in the snapshot repo.
+    """
+    raw = git(repo, ['rev-parse', '--git-path', 'index'], env)
+    return repo / os.fsdecode(raw.removesuffix(b'\n'))
+
+
+def _copy_index(source, target):
+    """Git replaces the index atomically. Read a single open file, not a
+    sequence of live path lookups. A new repository may have no index yet.
+    """
+    try:
+        index = source.open('rb')
+    except FileNotFoundError:
+        return
+    with index, target.open('xb') as copy:
+        shutil.copyfileobj(index, copy)
+    target.chmod(0o400)
+
+
+def _selection(repo, env):
+    """All selection and reporting inputs use the same private index and HEAD."""
+    entries = git(repo, ['ls-files', '--stage', '-z'], env)
     head = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', 'HEAD'],
                           env=env, capture_output=True)
     ref = [head.stdout.decode().strip()] if head.returncode == 0 else []
     changed = git(repo, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR',
                          *ref, '--'], env)
     names = [os.fsdecode(p) for p in changed.split(b'\0') if p]
-    ranges = _ranges(repo, env, ref, names)
-    after = git(repo, ['ls-files', '--stage', '-z'], env)
-    if before != after:
+    return entries, names, _ranges(repo, env, ref, names)
+
+
+def freeze(repo, env):
+    """Check one immutable index. If a later revision is pending, request a retry."""
+    override = os.environ.get('GIT_INDEX_FILE')
+    live = dict(env, GIT_INDEX_FILE=os.path.abspath(override)) if override else env
+    source = _source_index(repo, live)
+    with tempfile.TemporaryDirectory(prefix='zetetic-selection-') as directory:
+        private = Path(directory) / 'index'
+        _copy_index(source, private)
+        frozen = dict(env, GIT_INDEX_FILE=str(private), GIT_OPTIONAL_LOCKS='0')
+        entries, names, ranges = _selection(repo, frozen)
+    if entries != git(repo, ['ls-files', '--stage', '-z'], live):
         raise ValueError('Index changed during snapshot; rerun the gate')
-    return (_entries(before), names), ranges
+    return (_entries(entries), names), ranges
 
 
 def _materialize(repo, snapshot, selection, env):
