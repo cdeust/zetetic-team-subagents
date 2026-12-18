@@ -178,6 +178,17 @@ case "${1:-}" in
   # which silently prints an empty help. '[[:space:]]*' works on both seds.
   *) sed -n '2,/^$/s/^#[[:space:]]*//p' "$0"; exit 2 ;;
 esac
+# A named path that does not exist is a usage error, never a file that passes:
+# under zsh, an unquoted --files $FILES passes the whole list as one path. A path
+# that exists and is no regular file (a directory, a gitlink) is still skipped.
+# ${FILES[@]+...}: bash 3.2, the bash of macOS, refuses "${FILES[@]}" of an empty
+# array under set -u (--full names no file).
+for named in ${FILES[@]+"${FILES[@]}"}; do
+  if [[ ! -e "$named" && ! -L "$named" ]]; then
+    echo "ERROR: no such file: $named" >&2
+    exit 2
+  fi
+done
 
 # ── Should-skip decision ───────────────────────────────────────────────
 should_skip_file() {
@@ -211,7 +222,7 @@ should_skip_file() {
 # Staged names refer to whole index blobs materialized by staged_checks.py.
 collect_files_named() {
   local file
-  for file in "${FILES[@]}"; do
+  for file in ${FILES[@]+"${FILES[@]}"}; do
     [[ ! -f "$file" ]] && continue
     should_skip_file "$file" && continue
     echo "$file"
@@ -219,12 +230,15 @@ collect_files_named() {
 }
 
 collect_files_full() {
-  local file root; root="$(craft_repo_root)"
+  local file root listing; root="$(craft_repo_root)"
+  # A listing git refuses is an error, never an empty tree that passes.
+  listing="$(cd "$root" && git ls-files)" || return 2
   while IFS= read -r file; do
     [[ -z "$file" ]] && continue
     should_skip_file "$file" && continue
     [[ -f "$root/$file" ]] && echo "$root/$file"
-  done < <(cd "$root" 2>/dev/null && git ls-files 2>/dev/null)
+  done <<<"$listing"
+  return 0
 }
 
 # ── Finding accounting ─────────────────────────────────────────────────
@@ -260,7 +274,11 @@ craft_effective_sev() {
 craft_emit() {
   local rule="$1" sevvar="$2" f="$3" ln="$4" raw="$5" msg="$6" endln="${7:-$4}"
   local snippet
-  snippet=$(printf '%s' "$raw" | head -c 80 | tr '\t\n' '  ')
+  # The first 80 bytes, cut by bash in the C locale: no pipe, so neither tr of
+  # macOS on a character cut in two under UTF-8 nor head closing on a long line
+  # can stop the scan (see CRAFT_SCAN_END).
+  local LC_ALL=C
+  snippet="${raw:0:80}"; snippet="${snippet//$'\t'/ }"; snippet="${snippet//$'\n'/ }"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rule" "$sevvar" "$f" "$ln" "$snippet" "$msg" "$endln"
 }
 
@@ -316,12 +334,19 @@ check_file() {
 
 # Produce all finding RECORDS (one per line) for the selected file set. Runs the
 # detectors; their craft_emit output is the record stream. Stays in this pipeline.
+# It runs in a process substitution, whose exit status the main shell never sees:
+# a command that fails under set -e ends it in silence, and the findings of the
+# files after it were lost while the summary said PASSED. Its last record,
+# CRAFT_SCAN_END, is the proof that it reached its end; without it, no verdict.
+CRAFT_SCAN_END='CRAFT_SCAN_END'
 emit_all_records() {
-  local target
+  local target targets
+  targets="$($COLLECT)"
   while IFS= read -r target; do
     [[ -z "$target" ]] && continue
     check_file "$target"
-  done < <($COLLECT)
+  done <<<"$targets"
+  printf '%s\n' "$CRAFT_SCAN_END"
 }
 
 # Main-shell consumer: read each record, resolve severity (honors off / strict
@@ -332,6 +357,7 @@ craft_consume() {
   local rule sevvar f ln snippet msg endln sev label
   while IFS=$'\t' read -r rule sevvar f ln snippet msg endln; do
     [[ -z "$rule" ]] && continue
+    if [[ "$rule" == "$CRAFT_SCAN_END" ]]; then CRAFT_SCAN_COMPLETE=1; continue; fi
     # Diff scoping: under --staged, drop a finding whose span the commit never
     # touched. The measurement was still whole-file; only the blame is narrowed.
     ds_touches "$f" "$ln" "$endln" || { SUPPRESSED=$((SUPPRESSED + 1)); continue; }
@@ -353,7 +379,16 @@ case "$MODE" in
   full)   COLLECT=collect_files_full ;;
 esac
 
+CRAFT_SCAN_COMPLETE=0
 craft_consume < <(emit_all_records)
+# A scan that stopped gives no verdict: exit 2, or 1 once it has already found a
+# blocking error, since the hooks pass an exit of 2 (fail-open) and must not pass that.
+# Under the permissive profile no finding blocks, so a stopped scan exits 2 alone.
+if [[ $CRAFT_SCAN_COMPLETE -ne 1 ]]; then
+  echo "ERROR: the scan stopped before its last file; no verdict." >&2
+  [[ $ERRORS -gt 0 && "$CRAFTSMANSHIP_PROFILE" != "permissive" ]] && exit 1
+  exit 2
+fi
 
 # ── Summary ────────────────────────────────────────────────────────────
 echo ""
