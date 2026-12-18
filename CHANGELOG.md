@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The craftsmanship checker counts braces and parameters on code. A brace in a string, character, template, comment or JS/TS regular expression no longer moves the end of a function or class, so FUNCTION_TOO_LONG and CLASS_TOO_LONG measure the whole span. PARAM_COUNT no longer counts a comma inside a generic type, a default value or a string as a parameter (#286, #287). The reader is `tools/lib/craftsmanship-code.awk`, copied into the standalone gate package.
 - Staged craftsmanship and prose checks block changed names in the index containing control characters and validate line bounds before using them. Invalid scope data retains findings rather than silencing them. The canonical and standalone gate packages use the same validation.
 - The craftsmanship and prose checkers now read the same staged files as the commit hook. Their findings cover edits to structural spans and newly visible prose without charging the commit for unrelated lines (#278 and #279, contributed by @darval). The full-file and standard-input checks keep their original scope.
 - `tools/cycle_ledger.py close-disposed` accepts a pull request from the configured forge, including Gitea and GitLab subgroups (#277, contributed by @darval). The full project path and web port must match. An SSH transport port is not a web port. If the task commit reached the recorded default branch of `origin`, the stop gate also shows how to close it with `--sha` alone.
