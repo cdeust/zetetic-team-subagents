@@ -45,20 +45,46 @@ craft_is_brace_lang() {
   esac
 }
 
+# ── The code of a line (issue #286) ─────────────────────────────────────
+# craftsmanship-code.awk, beside this file, gives craft_code(line): the code of
+# a line with strings, characters, templates, comments and JS/TS regular
+# expressions removed. Brace spans and parameter lists are read from it. Every
+# awk program that uses it starts with "$CRAFT_AWK_CODE" and sets -v lang.
+# Absent, it is a usage/config error (exit 2), as an absent library is for the checker.
+CRAFT_AWK_CODE_FILE="$(dirname "${BASH_SOURCE[0]}")/craftsmanship-code.awk"
+if [[ ! -f "$CRAFT_AWK_CODE_FILE" ]]; then
+  echo "ERROR: code reader not found at $CRAFT_AWK_CODE_FILE" >&2
+  exit 2
+fi
+CRAFT_AWK_CODE="$(cat "$CRAFT_AWK_CODE_FILE")"
+# craftsmanship-params.awk: the parameters of the declarations of a line, for PARAM_COUNT.
+CRAFT_AWK_PARAMS_FILE="$(dirname "${BASH_SOURCE[0]}")/craftsmanship-params.awk"
+if [[ ! -f "$CRAFT_AWK_PARAMS_FILE" ]]; then
+  echo "ERROR: parameter reader not found at $CRAFT_AWK_PARAMS_FILE" >&2
+  exit 2
+fi
+CRAFT_AWK_PARAMS="$(cat "$CRAFT_AWK_PARAMS_FILE")"
+
 # ── Detector 1: FILE_TOO_LONG (§4.1) — language-agnostic ────────────────
+# §4.1 has no span: it is a property of the file as a whole. Its reported span
+# is therefore the whole file (1..lines), so under diff scoping it is attributed
+# whenever the commit changed that file ANYWHERE. That is the deliberate choice:
+# the rule asks the author to split a file they are already editing, the signal
+# is actionable in that commit, and scoping it to the changed lines would mean a
+# 900-line file could grow forever as long as each commit edited only its middle.
 craft_d1_file_too_long() {
   local f="$1" max="$2" flex="$3" lines
   lines=$(wc -l < "$f" 2>/dev/null | tr -d ' ') || return 0
   [[ -z "$lines" ]] && return 0
   craft_size_finding "FILE_TOO_LONG" "SEV_FILE_TOO_LONG" "$f" 1 \
-    "$lines" "$max" "$flex" "file has $lines lines (max $max)"
+    "$lines" "$max" "$flex" "file has $lines lines (max $max)" "" "$lines"
 }
 
 # ── Detector 2: NESTING_TOO_DEEP (§4.5) — brace depth or python indent ──
 craft_d2_nesting_too_deep() {
   local f="$1" max="$2" lang="$3"
   if craft_is_brace_lang "$lang"; then
-    craft_nest_brace "$f" "$max"
+    craft_nest_brace "$f" "$max" "$lang"
   elif [[ "$lang" == "python" ]]; then
     craft_nest_python "$f" "$max"
   fi
@@ -67,30 +93,20 @@ craft_d2_nesting_too_deep() {
 
 # Brace-depth nesting. §4.5 governs nested CONTROL FLOW, but a raw { } counter
 # cannot tell a control block from a DATA/object literal, and a brace inside a
-# string/comment/regex is not nesting at all. To avoid the worst false counts we
-# strip quoted spans, line comments and block comments before counting (so a
-# brace in "..."/'...'/`...` or after // or inside /* */ can't poison depth).
+# string/comment/regex is not nesting at all: depth is counted on the code of
+# each line (craft_code above), so such a brace cannot poison it.
 # Robust control-vs-data brace classification in shell is still not achievable,
 # so this detector is reported at ADVISE by default (SEV_NESTING_BRACE) and never
 # blocks valid object/array literals — see craftsmanship-checker.sh CRAFT-NEST.
 # Single awk pass (no per-line subprocess spawns). source: §4.5 NEST_MAX.
 craft_nest_brace() {
-  local f="$1" max="$2"
-  awk -v max="$max" '
-    function strip(s,   out,n,i,ch,q,esc,bc) {
-      out=""; n=length(s); q=""; bc=0
-      for(i=1;i<=n;i++){ ch=substr(s,i,1)
-        if(bc){ if(ch=="*" && substr(s,i+1,1)=="/"){ bc=0; i++ }; continue }
-        if(q!=""){ if(esc){esc=0} else if(ch=="\\"){esc=1} else if(ch==q){q=""}; continue }
-        if(ch=="/" && substr(s,i+1,1)=="/") break
-        if(ch=="/" && substr(s,i+1,1)=="*"){ bc=1; i++; continue }
-        if(ch=="\"" || ch=="'\''" || ch=="`"){ q=ch; continue }
-        out=out ch }
-      return out
-    }
-    { code=strip($0); o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code)
+  local f="$1" max="$2" lang="$3"
+  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"'
+    { code=craft_code($0); o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code)
+      # A new outer block can raise the depth of unmodified inner lines.
+      if(depth==0 && o>c) opening=NR
       depth+=o-c; if(depth<0) depth=0
-      if(depth>max){ s=$0; gsub(/\t/," ",s); printf "%d\t%d\t%s\n", NR, depth, s } }
+      if(depth>max){ s=$0; gsub(/\t/," ",s); printf "%d\t%d\t%d\t%s\n", NR, depth, opening, s } }
   ' "$f" 2>/dev/null | craft_replay_nest "$f" "$max" "block depth" "SEV_NESTING_BRACE"
 }
 
@@ -103,19 +119,19 @@ craft_nest_python() {
     { line=$0; gsub(/\t/,"    ",line); if(line ~ /^[[:space:]]*(#|$)/) next
       match(line,/^ */); units=int(RLENGTH/4)
       if(units>max && line ~ /^[[:space:]]*(if|elif|else|for|while|with|try|except|def|class|match|case)[[:space:](:]/)
-        { printf "%d\t%d\t%s\n", NR, units, line } }
+        { printf "%d\t%d\t%d\t%s\n", NR, units, NR, line } }
   ' "$f" 2>/dev/null | craft_replay_nest "$f" "$max" "indent depth" "SEV_NESTING_TOO_DEEP"
 }
 
-# Shared: turn "line<TAB>depth<TAB>snippet" rows into NESTING findings. The SEV
+# Shared: turn "line<TAB>depth<TAB>opening<TAB>snippet" rows into NESTING findings. The SEV
 # var name ($4) differs by language: python indent-depth is sound (BLOCK), while
 # brace-depth is heuristic (SEV_NESTING_BRACE, ADVISE by default) — see §4.5.
 craft_replay_nest() {
-  local f="$1" max="$2" kind="$3" sevvar="${4:-SEV_NESTING_TOO_DEEP}" ln depth snip
-  while IFS=$'\t' read -r ln depth snip; do
+  local f="$1" max="$2" kind="$3" sevvar="${4:-SEV_NESTING_TOO_DEEP}" ln depth opening snip
+  while IFS=$'\t' read -r ln depth opening snip; do
     [[ -z "$ln" ]] && continue
     craft_emit "NESTING_TOO_DEEP" "$sevvar" "$f" "$ln" \
-      "$snip" "$kind $depth (max $max)"
+      "$snip" "$kind $depth (max $max)" "$opening"
   done
 }
 
@@ -187,7 +203,7 @@ craft_fn_bash() {
 # same as any other nested construct — CRAFT-FN-CONTROLHEADER-FP above).
 craft_fn_brace() {
   local f="$1" max="$2" flex="$3" lang="$4"
-  awk -v max="$max" '
+  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"'
     function emit(name,start,len){ printf "%d\t%s\t%d\n", start, name, len }
     function is_fn_header(line,   w) {
       if (line ~ /(^|[^A-Za-z0-9_])(function|func|fn|def)([^A-Za-z0-9_]|$)/) return 1
@@ -214,22 +230,30 @@ craft_fn_brace() {
       if (w ~ /^[(!+~-].*\)[[:space:]]*=>[[:space:]]*\{/) return 1
       return 0
     }
-    !open && is_fn_header($0) {
-      if (is_iife_header($0)) next
+    { code=craft_code($0) }
+    !open && is_fn_header(code) {
+      if (is_iife_header(code)) next
       sline=NR; depth=0; open=1; sname="fn@"NR
     }
-    open { o=gsub(/\{/,"{"); c=gsub(/\}/,"}"); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    # A span still open at the end of the file is measured to its last line, never left unmeasured.
+    END { if(open){ len=NR-sline; if(len>max) emit(sname,sline,len) } }
   ' "$f" 2>/dev/null | craft_replay_fn "$f" "$max" "$flex"
 }
 
 # Shared: turn "start<TAB>name<TAB>len" rows into size findings at the head line.
+# The span's last line (start+len) is reported as the finding's end, so diff
+# scoping can tell whether the commit touched anywhere INSIDE the function —
+# not merely its header line. A function the commit edited anywhere is the
+# commit's to answer for; one it never entered is not.
 craft_replay_fn() {
   local f="$1" max="$2" flex="$3" start name len head
   while IFS=$'\t' read -r start name len; do
     [[ -z "$start" ]] && continue
     head=$(sed -n "${start}p" "$f" 2>/dev/null)
     craft_size_finding "FUNCTION_TOO_LONG" "SEV_FUNCTION_TOO_LONG" "$f" "$start" \
-      "$len" "$max" "$flex" "function ${name} spans $len lines (max $max)" "$head"
+      "$len" "$max" "$flex" "function ${name} spans $len lines (max $max)" "$head" \
+      "$((start + len))"
   done
 }
 
@@ -238,7 +262,7 @@ craft_d4_class_too_long() {
   local f="$1" max="$2" flex="$3" lang="$4"
   case "$lang" in
     python)              craft_class_python "$f" "$max" "$flex" ;;
-    js|ts|go|rust|swift) craft_class_brace "$f" "$max" "$flex" ;;
+    js|ts|go|rust|swift) craft_class_brace "$f" "$max" "$flex" "$lang" ;;
     *)                   : ;;  # bash/unknown: no class construct => fail-open
   esac
 }
@@ -259,24 +283,29 @@ craft_class_python() {
 }
 
 craft_class_brace() {
-  local f="$1" max="$2" flex="$3"
-  awk -v max="$max" '
+  local f="$1" max="$2" flex="$3" lang="$4"
+  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"'
     function emit(name,start,len){ printf "%d\t%s\t%d\n", start, name, len }
-    !open && /(^|[[:space:]])(class|struct|interface|enum|impl)[[:space:]]+[A-Za-z_]/ {
+    { code=craft_code($0) }
+    !open && code ~ /(^|[[:space:]])(class|struct|interface|enum|impl)[[:space:]]+[A-Za-z_]/ {
       sline=NR; depth=0; open=1
       match($0,/(class|struct|interface|enum|impl)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/); sname=substr($0,RSTART,RLENGTH)
     }
-    open { o=gsub(/\{/,"{"); c=gsub(/\}/,"}"); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    # A span still open at the end of the file is measured to its last line, never left unmeasured.
+    END { if(open){ len=NR-sline; if(len>max) emit(sname,sline,len) } }
   ' "$f" 2>/dev/null | craft_replay_class "$f" "$max" "$flex"
 }
 
+# As craft_replay_fn: the span's last line goes to the finding, for diff scoping.
 craft_replay_class() {
   local f="$1" max="$2" flex="$3" start name len head
   while IFS=$'\t' read -r start name len; do
     [[ -z "$start" ]] && continue
     head=$(sed -n "${start}p" "$f" 2>/dev/null)
     craft_size_finding "CLASS_TOO_LONG" "SEV_CLASS_TOO_LONG" "$f" "$start" \
-      "$len" "$max" "$flex" "class ${name} spans $len lines (max $max)" "$head"
+      "$len" "$max" "$flex" "class ${name} spans $len lines (max $max)" "$head" \
+      "$((start + len))"
   done
 }
 
@@ -295,26 +324,13 @@ craft_d5_param_count() {
     python|js|ts|go|rust|swift) : ;;
     *) return 0 ;;  # bash (positional $1..) + unknown grammar: fail-open
   esac
-  awk -v max="$max" '
-    function is_decl(line) {
-      if (line ~ /(^|[^A-Za-z0-9_])(def|function|func|fn|method|sub)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(/) return 1
-      if (line ~ /[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*[:=][[:space:]]*\([^)]*\)[[:space:]]*=>/) return 1
-      return 0
-    }
-    { line=$0
+  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"$'\n'"$CRAFT_AWK_PARAMS"'
+    { line=$0; code=craft_code($0)
       if (in_doc) { if (line ~ /("""|'\'''\'''\'')/) in_doc=0; next }
       if (line ~ /^[[:space:]]*("""|'\'''\'''\'')/ && line !~ /("""|'\'''\'''\'').*("""|'\'''\'''\'')/) { in_doc=1; next }
       if (line ~ /^[[:space:]]*(#|\/\/|\*|-)/) next
-      if (!is_decl(line)) next
-      i=index(line,"("); if(i==0) next
-      n=split(substr(line,i),ch,""); inner=""; d=0
-      for(k=1;k<=n;k++){ c=ch[k]
-        if(c=="("){d++; if(d==1) continue} else if(c==")"){d--; if(d==0) break}
-        if(d>=1) inner=inner c }
-      gsub(/^[[:space:]]+|[[:space:]]+$/,"",inner)
-      if(inner=="") next
-      cnt=split(inner,parts,","); real=0
-      for(k=1;k<=cnt;k++){ p=parts[k]; gsub(/^[[:space:]]+|[[:space:]]+$/,"",p); if(p!="" && p!="self" && p!="cls") real++ }
+      real=0
+      for (p = next_decl(code, 1); p > 0; p = next_decl(code, p + 1)) { n = count(code, p); if (n > real) real = n }
       if(real>max) printf "%d\t%d\t%s\n", NR, real, line
     }
   ' "$f" 2>/dev/null | craft_replay_param "$f" "$max"

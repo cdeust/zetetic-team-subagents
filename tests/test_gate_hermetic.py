@@ -141,7 +141,7 @@ HOLDER = (
     'echo "$who" > "$D/ready"\n'
     "cat <&3 >/dev/null\n"
     'for f in "$@"; do [ -f "$f" ] || continue; if grep -q BAD "$f"; then exit 1; fi; done\n'
-)  # a check that skips a file it cannot find, as tools/craftsmanship-checker.sh does: it passes an emptied checkout
+)  # a check that skips a file it cannot find (tools/craftsmanship-checker.sh --files now refuses one): it passes an emptied checkout
 
 
 class Holds:

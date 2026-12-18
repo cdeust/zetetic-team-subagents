@@ -9,12 +9,12 @@
 #   tools/craftsmanship-checker.sh --full                # audit sweep over tracked files
 #
 # Exit codes: 0 no blocking findings (or permissive), 1 blocking findings, 2 usage/config error.
-# (pre-commit treats any non-zero as a block, so usage errors also stop a commit — intended.)
+# Unsupported changed names block before a staged scan; the hook host decides how to handle usage errors.
 #
 # Profile (CRAFTSMANSHIP_PROFILE): strict | standard | permissive (default standard).
 #   standard   — errors block, warnings inform.
 #   strict     — warnings promoted to errors.
-#   permissive — always exit 0, still reports.
+#   permissive — findings from detectors still report but do not block.
 # A committed .craftsmanship.conf value OVERRIDES the live env (sourced after the env default).
 # Bad profile value => exit 2 to stderr.
 #
@@ -22,7 +22,7 @@
 # threshold, downgrade a rule block->advise, or turn it off. Unlike zetetic-checker,
 # there is NO anti-tamper guard. Defaults stay strict and sourced (see below).
 #
-# Findings + summary go to STDOUT. stderr is reserved for usage/config errors.
+# Findings and summary go to stdout. Usage, config and staged input diagnostics go to stderr.
 # Per finding: '<RULE> (<error|warn>)    <file>:<line>: <head -c 80 of line>'.
 #
 # Detectors (audit §5). BLOCK = deterministic; ADVISE = heuristic.
@@ -51,6 +51,13 @@
 # Rule provenance: rules/coding-standards.md §4, §2.2, §9, §1.3, §5.2.
 
 set -euo pipefail
+
+CRAFT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$CRAFT_SELF_DIR/lib/diff-scope.sh"
+if [[ "${1:-}" == "--staged" ]]; then
+  ds_staged craftsmanship-checker.sh
+fi
 
 # ── Defaults (thresholds) ──────────────────────────────────────────────
 # source: rules/coding-standards.md §4 (Martin 2008, Clean Code Ch.3 & Ch.10).
@@ -149,7 +156,6 @@ case "$CRAFTSMANSHIP_PROFILE" in
 esac
 
 # ── Source detector library ────────────────────────────────────────────
-CRAFT_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRAFT_LIB="$CRAFT_SELF_DIR/lib/craftsmanship-detectors.sh"
 if [[ ! -f "$CRAFT_LIB" ]]; then
   echo "ERROR: detector library not found at $CRAFT_LIB" >&2
@@ -158,17 +164,31 @@ fi
 # shellcheck disable=SC1090
 source "$CRAFT_LIB"
 
+# Diff scoping (CRAFT-STAGED-PREEXISTING). Whole-file MEASUREMENT is kept — it
+# is the only correct way to size a function — and only the REPORTING decision
+# narrows: in --staged mode a finding is reported when its span intersects a
+# line the commit changed. See tools/lib/diff-scope.sh for the contract.
 # ── Argument parsing (first-positional dispatch) ───────────────────────
 MODE=""
 FILES=()
 case "${1:-}" in
-  --staged) MODE="staged" ;;
   --files)  MODE="files"; shift; FILES=("$@") ;;
-  --full)   MODE="full" ;;
+  --full)   unset ZETETIC_DIFF_RANGES; MODE="full" ;;
   # POSIX bracket class instead of GNU '\?': BSD/macOS sed treats '\?' literally,
   # which silently prints an empty help. '[[:space:]]*' works on both seds.
   *) sed -n '2,/^$/s/^#[[:space:]]*//p' "$0"; exit 2 ;;
 esac
+# A named path that does not exist is a usage error, never a file that passes:
+# under zsh, an unquoted --files $FILES passes the whole list as one path. A path
+# that exists and is no regular file (a directory, a gitlink) is still skipped.
+# ${FILES[@]+...}: bash 3.2, the bash of macOS, refuses "${FILES[@]}" of an empty
+# array under set -u (--full names no file).
+for named in ${FILES[@]+"${FILES[@]}"}; do
+  if [[ ! -e "$named" && ! -L "$named" ]]; then
+    echo "ERROR: no such file: $named" >&2
+    exit 2
+  fi
+done
 
 # ── Should-skip decision ───────────────────────────────────────────────
 should_skip_file() {
@@ -199,21 +219,10 @@ should_skip_file() {
 }
 
 # ── File discovery ─────────────────────────────────────────────────────
-# CRITICAL (audit C1-5): structural rules need WHOLE-FILE context. For --staged
-# we derive the changed-FILE set and re-read each in full — scoring from staged
-# added-lines in isolation would silently disable detectors 1-5 in the commit gate.
-collect_files_staged() {
-  local file root; root="$(craft_repo_root)"
-  while IFS= read -r file; do
-    [[ -z "$file" ]] && continue
-    should_skip_file "$file" && continue
-    [[ -f "$root/$file" ]] && echo "$root/$file"
-  done < <(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null)
-}
-
+# Staged names refer to whole index blobs materialized by staged_checks.py.
 collect_files_named() {
   local file
-  for file in "${FILES[@]}"; do
+  for file in ${FILES[@]+"${FILES[@]}"}; do
     [[ ! -f "$file" ]] && continue
     should_skip_file "$file" && continue
     echo "$file"
@@ -221,17 +230,24 @@ collect_files_named() {
 }
 
 collect_files_full() {
-  local file root; root="$(craft_repo_root)"
+  local file root listing; root="$(craft_repo_root)"
+  # A listing git refuses is an error, never an empty tree that passes.
+  listing="$(cd "$root" && git ls-files)" || return 2
   while IFS= read -r file; do
     [[ -z "$file" ]] && continue
     should_skip_file "$file" && continue
     [[ -f "$root/$file" ]] && echo "$root/$file"
-  done < <(cd "$root" 2>/dev/null && git ls-files 2>/dev/null)
+  done <<<"$listing"
+  return 0
 }
 
 # ── Finding accounting ─────────────────────────────────────────────────
 ERRORS=0
 WARNINGS=0
+# Findings measured but not attributed to this commit (diff scoping). Counted
+# and reported rather than dropped in silence: a gate that quietly stops
+# reporting is indistinguishable from a gate that broke.
+SUPPRESSED=0
 
 # Resolve a rule's effective severity by indirection on its SEV_* variable,
 # applying the strict-profile promotion (advise -> block). Echoes block|advise|off.
@@ -243,33 +259,45 @@ craft_effective_sev() {
   echo "$sev"
 }
 
-# Emit one finding RECORD. Args: RULE SEVVAR FILE LINE RAWLINE MESSAGE.
+# Emit one finding RECORD. Args: RULE SEVVAR FILE LINE RAWLINE MESSAGE [ENDLINE].
 # Detectors run inside pipelines (subshells), so emit MUST NOT mutate the
 # ERRORS/WARNINGS counters here — the increments would be lost with the subshell.
 # Instead it writes a tab-delimited record to stdout; the main-shell consumer
 # (craft_consume) resolves severity, formats, and counts. Newlines/tabs in the
 # snippet are stripped so each finding is exactly one record line.
+#
+# ENDLINE is the last line of the finding's SPAN, for the rules that have one
+# (a function's or class's closing line). It is what diff scoping intersects
+# against the commit's changed lines, so a line-only rule may leave it out and
+# be attributed by its single line. The MESSAGE field is kept 6th so a detector
+# that does not know its span needs no change.
 craft_emit() {
-  local rule="$1" sevvar="$2" f="$3" ln="$4" raw="$5" msg="$6"
+  local rule="$1" sevvar="$2" f="$3" ln="$4" raw="$5" msg="$6" endln="${7:-$4}"
   local snippet
-  snippet=$(printf '%s' "$raw" | head -c 80 | tr '\t\n' '  ')
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$rule" "$sevvar" "$f" "$ln" "$snippet" "$msg"
+  # The first 80 bytes, cut by bash in the C locale: no pipe, so neither tr of
+  # macOS on a character cut in two under UTF-8 nor head closing on a long line
+  # can stop the scan (see CRAFT_SCAN_END).
+  local LC_ALL=C
+  snippet="${raw:0:80}"; snippet="${snippet//$'\t'/ }"; snippet="${snippet//$'\n'/ }"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rule" "$sevvar" "$f" "$ln" "$snippet" "$msg" "$endln"
 }
 
 # Size-rule helper applying the §10 flex band. Args:
-#   RULE SEVVAR FILE LINE VALUE LIMIT BAND MESSAGE [RAWLINE]
+#   RULE SEVVAR FILE LINE VALUE LIMIT BAND MESSAGE [RAWLINE] [ENDLINE]
 # >limit and <=band*limit => advise; >band*limit => the rule's configured severity.
+# ENDLINE is the span's last line, for diff scoping; it defaults to LINE.
 craft_size_finding() {
   local rule="$1" sevvar="$2" f="$3" ln="$4" val="$5" limit="$6" band="$7"
-  local msg="$8" raw="${9:-}"
+  local msg="$8" raw="${9:-}" endln="${10:-$4}"
   [[ "$val" -le "$limit" ]] && return 0
   local threshold
   threshold=$(awk -v l="$limit" -v b="$band" 'BEGIN{ printf "%d", l*b }')
   [[ -z "$raw" ]] && raw="$msg"
   if [[ "$val" -le "$threshold" ]]; then
-    craft_emit "$rule" "SEV___ADVISE_BAND__" "$f" "$ln" "$raw" "$msg (within ${band}x flex band — advisory)"
+    craft_emit "$rule" "SEV___ADVISE_BAND__" "$f" "$ln" "$raw" \
+      "$msg (within ${band}x flex band — advisory)" "$endln"
   else
-    craft_emit "$rule" "$sevvar" "$f" "$ln" "$raw" "$msg"
+    craft_emit "$rule" "$sevvar" "$f" "$ln" "$raw" "$msg" "$endln"
   fi
 }
 
@@ -306,12 +334,19 @@ check_file() {
 
 # Produce all finding RECORDS (one per line) for the selected file set. Runs the
 # detectors; their craft_emit output is the record stream. Stays in this pipeline.
+# It runs in a process substitution, whose exit status the main shell never sees:
+# a command that fails under set -e ends it in silence, and the findings of the
+# files after it were lost while the summary said PASSED. Its last record,
+# CRAFT_SCAN_END, is the proof that it reached its end; without it, no verdict.
+CRAFT_SCAN_END='CRAFT_SCAN_END'
 emit_all_records() {
-  local target
+  local target targets
+  targets="$($COLLECT)"
   while IFS= read -r target; do
     [[ -z "$target" ]] && continue
     check_file "$target"
-  done < <($COLLECT)
+  done <<<"$targets"
+  printf '%s\n' "$CRAFT_SCAN_END"
 }
 
 # Main-shell consumer: read each record, resolve severity (honors off / strict
@@ -319,9 +354,13 @@ emit_all_records() {
 # shell (records arrive via process substitution feeding this while loop, whose
 # body runs in the main shell — same pattern as zetetic-checker's check_line loop).
 craft_consume() {
-  local rule sevvar f ln snippet msg sev label
-  while IFS=$'\t' read -r rule sevvar f ln snippet msg; do
+  local rule sevvar f ln snippet msg endln sev label
+  while IFS=$'\t' read -r rule sevvar f ln snippet msg endln; do
     [[ -z "$rule" ]] && continue
+    if [[ "$rule" == "$CRAFT_SCAN_END" ]]; then CRAFT_SCAN_COMPLETE=1; continue; fi
+    # Diff scoping: under --staged, drop a finding whose span the commit never
+    # touched. The measurement was still whole-file; only the blame is narrowed.
+    ds_touches "$f" "$ln" "$endln" || { SUPPRESSED=$((SUPPRESSED + 1)); continue; }
     sev="$(craft_effective_sev "$sevvar")"
     [[ "$sev" == "off" ]] && continue
     if [[ "$sev" == "block" ]]; then
@@ -336,18 +375,30 @@ craft_consume() {
 
 # ── Main ───────────────────────────────────────────────────────────────
 case "$MODE" in
-  staged) COLLECT=collect_files_staged ;;
   files)  COLLECT=collect_files_named ;;
   full)   COLLECT=collect_files_full ;;
 esac
 
+CRAFT_SCAN_COMPLETE=0
 craft_consume < <(emit_all_records)
+# A scan that stopped gives no verdict: exit 2, or 1 once it has already found a
+# blocking error, since the hooks pass an exit of 2 (fail-open) and must not pass that.
+# Under the permissive profile no finding blocks, so a stopped scan exits 2 alone.
+if [[ $CRAFT_SCAN_COMPLETE -ne 1 ]]; then
+  echo "ERROR: the scan stopped before its last file; no verdict." >&2
+  [[ $ERRORS -gt 0 && "$CRAFTSMANSHIP_PROFILE" != "permissive" ]] && exit 1
+  exit 2
+fi
 
 # ── Summary ────────────────────────────────────────────────────────────
 echo ""
 echo "Profile: $CRAFTSMANSHIP_PROFILE  ($MODE mode)"
 echo "Errors:   $ERRORS  (blocking)"
 echo "Warnings: $WARNINGS  (advisory — promoted to errors when profile=strict)"
+if [[ $SUPPRESSED -gt 0 ]]; then
+  echo "Pre-existing: $SUPPRESSED finding(s) measured in changed files but outside the lines this commit"
+  echo "              touched — not attributed to it. Run --files on the file to see them all."
+fi
 
 if [[ "$CRAFTSMANSHIP_PROFILE" == "permissive" ]]; then
   echo "PASSED (permissive): all findings are informational."
