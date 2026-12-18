@@ -4,19 +4,16 @@
 # a program on its own. Each function reads the code of a line, as craft_code
 # gives it, and the language in lang.
 # The ( of the next declaration from `from`, 0 when none: a named def/function/func/fn/method/sub, or
-# `name = (...) =>` / `name: (...) =>`. Never the first ( of the line, a call that may hold it (issue #286). Its
-# parentheses may close on a later line: the caller then gathers the lines until they do (pending). decl_arrow says
-# which form it is, since only the second needs its => checked.
+# `name = (...) =>` / `name: (...) =>`. Never the first ( of the line, a call that may hold it (issue #286).
 function next_decl(code, from,   rest, at, p, shut) {
   while (from <= length(code)) {
     rest = substr(code, from)
     if (!match(rest, /(^|[^A-Za-z0-9_])(def|function|func|fn|method|sub)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(|[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*[:=][[:space:]]*\(/)) return 0
     at = from + RSTART - 1; p = at + RLENGTH - 1
-    # The keyword form only when a keyword, a space and a name lead to the (: `fn = (` is an assignment.
-    decl_arrow = (substr(code, at, RLENGTH) !~ /^([^A-Za-z0-9_])?(def|function|func|fn|method|sub)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\($/)
-    if (!decl_arrow) return p
+    # The keyword form only when a keyword, a space and a name lead to the (: `fn = (` and `rect_def = (` are tuples.
+    if (substr(code, at, RLENGTH) ~ /^([^A-Za-z0-9_])?(def|function|func|fn|method|sub)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\($/) return p
     shut = closing(code, p)
-    if (shut == 0 || is_arrow(code, shut)) return p
+    if (shut > 0 && substr(code, shut + 1) ~ /^[[:space:]]*=>/) return p
     from = p + 1
   }
   return 0
@@ -41,14 +38,3 @@ function count(code, i,   n,k,c,p,d,g,cur,real,angled) {
   return real+is_param(cur)
 }
 function is_param(p) { gsub(/^[[:space:]]+|[[:space:]]+$/,"",p); return (p!="" && p!="self" && p!="cls") }
-# Whether the ) at shut is followed by =>, after an optional return type.
-function is_arrow(code, shut) { return substr(code, shut + 1) ~ /^[[:space:]]*(:[^=;{]*)?=>/ }
-# The parameters gathered over several lines (pend, from the line pline): 0 while they do not close; once they do,
-# the declaration is counted at its first line, unless it is the second form without =>.
-function pending(   shut, n) {
-  shut = closing(pend, 1)
-  if (shut == 0) return 0
-  if (!parrow || is_arrow(pend, shut)) { n = count(pend, 1); if (n > max) printf "%d\t%d\t%s\n", pline, n, praw }
-  pend = ""
-  return 1
-}

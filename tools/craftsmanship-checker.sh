@@ -181,7 +181,9 @@ esac
 # A named path that does not exist is a usage error, never a file that passes:
 # under zsh, an unquoted --files $FILES passes the whole list as one path. A path
 # that exists and is no regular file (a directory, a gitlink) is still skipped.
-for named in "${FILES[@]}"; do
+# ${FILES[@]+...}: bash 3.2, the bash of macOS, refuses "${FILES[@]}" of an empty
+# array under set -u (--full names no file).
+for named in ${FILES[@]+"${FILES[@]}"}; do
   if [[ ! -e "$named" && ! -L "$named" ]]; then
     echo "ERROR: no such file: $named" >&2
     exit 2
@@ -220,7 +222,7 @@ should_skip_file() {
 # Staged names refer to whole index blobs materialized by staged_checks.py.
 collect_files_named() {
   local file
-  for file in "${FILES[@]}"; do
+  for file in ${FILES[@]+"${FILES[@]}"}; do
     [[ ! -f "$file" ]] && continue
     should_skip_file "$file" && continue
     echo "$file"
@@ -381,9 +383,10 @@ CRAFT_SCAN_COMPLETE=0
 craft_consume < <(emit_all_records)
 # A scan that stopped gives no verdict: exit 2, or 1 once it has already found a
 # blocking error, since the hooks pass an exit of 2 (fail-open) and must not pass that.
+# Under the permissive profile no finding blocks, so a stopped scan exits 2 alone.
 if [[ $CRAFT_SCAN_COMPLETE -ne 1 ]]; then
   echo "ERROR: the scan stopped before its last file; no verdict." >&2
-  [[ $ERRORS -gt 0 ]] && exit 1
+  [[ $ERRORS -gt 0 && "$CRAFTSMANSHIP_PROFILE" != "permissive" ]] && exit 1
   exit 2
 fi
 

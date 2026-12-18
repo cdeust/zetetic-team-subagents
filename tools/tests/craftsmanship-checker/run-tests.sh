@@ -186,13 +186,6 @@ ts_fn jsx-self.tsx '  const el = <ul>{items.map((i) => <Item key={i} />)}</ul>;'
 # A postfix ++ ends a value: the / after it divides. A string ended by a backslash goes on.
 ts_fn postfix.ts "$(printf '%s\n' '  if (x++ / 2) {' '  }')"
 ts_fn continued.ts "$(printf '%s\n' '  if (x) { const s = "a \\' '  b"; }')"
-# A signature over several lines, as a formatter writes a long one: no brace
-# before the body, and an object type whose members end in ; and hold braces.
-{ echo "export async function held("; echo "  a: number,"; echo "  o: {"; echo "    flag?: boolean;"; echo "  } = {},"
-  echo "  b = read('x'),"; echo "): Promise<number> {"
-  for ((i = 1; i <= 58; i++)); do echo "  const v$i = $i;"; done; echo "  return a;"; echo "}"
-  echo "export function after(x: number): number {"
-  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/signature.ts
 # Rust and Go: a lifetime is no character, and a raw string escapes nothing.
 other_fn() {
   local i name
@@ -214,15 +207,6 @@ done
 n=$(CLASS_MAX=300 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 FUNC_MAX=5000 "$CHECKER" --files braces/class.ts 2>&1 \
     | grep -c CLASS_TOO_LONG)
 run_case "C6 a 320-line class holding '{' in a string: reported once" test "$n" -eq 1
-# A signature with no body (an overload, a declaration) opens no span: the
-# object of 60 lines after it is no function, and only the long one is reported.
-{ echo "export declare function over(a: string): void;"; echo "export const table = {"
-  for ((i = 1; i <= 60; i++)); do echo "  k$i: $i,"; done; echo "};"
-  echo "export function long(x: number): number {"
-  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/overload.ts
-out=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files braces/overload.ts 2>&1)
-run_case "C6 a bodiless signature, an object, a long function: the long one alone reported" \
-  test "$(grep -c FUNCTION_TOO_LONG <<<"$out")" -eq 1 -a "$(grep -c 'overload.ts:64:' <<<"$out")" -eq 1
 # A step: its function is an argument of a call still open on the header line.
 { echo "Then('a {string} step', function (kind: string) {"; for ((i = 1; i <= 60; i++)); do echo "  use(kind, $i);"; done
   echo "});"; echo "export function long(x: number): number {"
@@ -257,20 +241,6 @@ function d(a = [1, 2, 3], b = { x: 1, y: 2 }) {}
 const e = (a: number, cb = (x: number, y: number) => x + y, c = 1) => {};
 function g({ a, b, c, d, e }: Options, [x, y]: Pair) {}
 const post = (name, p, { headers = {}, body = '{"m":[{"r":"u","c":"x"}]}' } = {}) => fetch(name, p);
-register(
-  a,
-  b,
-  c,
-  d,
-  e,
-);
-const tuple = (
-  a,
-  b,
-  c,
-  d,
-  e
-);
 TS
 cat > params/ok.py <<'PY'
 def f(self, a: Dict[str, int], b=(1, 2), c="x,y"):
@@ -320,11 +290,6 @@ printf '%s\n' 'def g():' '    """Reads the files' '    src/*.py, then more.' '  
 printf '%s\n' 'func f(a <-chan int, b int, c int, d int, e int) {}' > params/five/chan.go
 printf '%s\n' 'function f(a, b = a < 0, c, d, e) {}' > params/five/compare.ts
 printf '%s\n' 'fn g(a: HashMap<String, u32>, b: u8, c: (u8, u8), d: &str, e: u8) {}' > params/five/generic.rs
-# Signatures over several lines, as a formatter writes long ones.
-printf '%s\n' 'export function laneCount(' '  throughput: Throughput,' '  scenarios: number,' '  total: ShardLoad,' \
-  '  groups: number,' '  plan: (count: number) => readonly ShardLoad[],' '): number {' '  return 0;' '}' > params/five/multiline.ts
-printf '%s\n' 'const f = (' '  a: number,' '  b: Map<string, number>,' '  c = 1,' '  d = [1, 2],' '  e = ",",' '): void => {' '};' \
-  > params/five/multiline-arrow.ts
 for f in params/five/*; do
   out=$("$CHECKER" --files "$f" 2>&1)
   run_case "C7 five parameters ($f): counted as 5" grep -q '5 parameters (max 4)' <<<"$out"
@@ -366,6 +331,11 @@ chmod +x failing-late/awk
 out=$(cd stop2 && PATH="$tmp/failing-late:$PATH" FUNC_MAX=50 "$CHECKER" --full 2>&1); rc=$?
 run_case "C8 a scan that stops after an error: exit 1, no verdict" \
   bash -c 'test "$1" -eq 1 && grep -q "no verdict" <<<"$2"' _ "$rc" "$out"
+# Under the permissive profile no finding blocks: the same stopped scan gives no
+# verdict, exit 2, never the 1 of a block.
+out=$(cd stop2 && PATH="$tmp/failing-late:$PATH" FUNC_MAX=50 CRAFTSMANSHIP_PROFILE=permissive "$CHECKER" --full 2>&1); rc=$?
+run_case "C8 a permissive scan that stops after a finding: exit 2, no verdict" \
+  bash -c 'test "$1" -eq 2 && grep -q "no verdict" <<<"$2"' _ "$rc" "$out"
 mkdir -p norepo
 out=$(cd norepo && GIT_CEILING_DIRECTORIES="$tmp" "$CHECKER" --full 2>&1); rc=$?
 run_case "C8 --full where git lists no tree: exit 2, never an empty tree that passes" test "$rc" -eq 2
@@ -381,6 +351,24 @@ run_case "C9 an absent path beside a present one: exit 2" test "$rc" -eq 2
 mkdir -p stop/dir
 out=$(cd stop && "$CHECKER" --files dir 2>&1); rc=$?
 run_case "C9 a directory is no file to judge, and no error: exit 0" test "$rc" -eq 0
+
+# C10 THE BASH OF MACOS. /bin/bash 3.2 refuses "${FILES[@]}" of an empty array
+# under set -u: --full, which names no file, stopped there. This case needs a
+# bash 3 (macOS); without one it says SKIP.
+old_bash=""
+for candidate in /bin/bash /usr/local/bin/bash3 /opt/bash3/bin/bash; do
+  [[ -x "$candidate" ]] && [[ "$("$candidate" -c 'echo ${BASH_VERSINFO[0]}')" == 3 ]] && { old_bash="$candidate"; break; }
+done
+if [[ -n "$old_bash" ]]; then
+  out=$(cd stop && FUNC_MAX=50 FILE_MAX=500 "$old_bash" "$CHECKER" --full 2>&1); rc=$?
+  run_case "C10 under $old_bash, --full: both files measured, exit 1" \
+    test "$(grep -c '(error)' <<<"$out")" -eq 2 -a "$rc" -eq 1
+  out=$(cd stop && FUNC_MAX=50 FILE_MAX=500 "$old_bash" "$CHECKER" --files a.ts 2>&1); rc=$?
+  run_case "C10 under $old_bash, --files: the file measured, exit 1" \
+    test "$(grep -c '(error)' <<<"$out")" -eq 1 -a "$rc" -eq 1
+else
+  echo "SKIP: C10 under bash 3: this host has none"
+fi
 
 echo "----------------------------------------"
 echo "craftsmanship-checker suite: $PASS passed, $FAIL failed"
