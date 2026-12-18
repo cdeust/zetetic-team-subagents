@@ -19,6 +19,7 @@ FILES = (
     'tools/fail-before-checker.sh', 'tools/fail-before-runners.sh',
     'tools/zetetic-checker.sh', 'tools/craftsmanship-checker.sh',
     'tools/lib/craftsmanship-detectors.sh', 'tools/lib/craftsmanship-code.awk',
+    'tools/lib/craftsmanship-params.awk',
     'tools/lib/diff-scope.sh',
     'tools/redaction-checker.sh',
     'tools/redaction_gate.py', 'tools/deletion_gate.py',

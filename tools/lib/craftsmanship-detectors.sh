@@ -57,6 +57,13 @@ if [[ ! -f "$CRAFT_AWK_CODE_FILE" ]]; then
   exit 2
 fi
 CRAFT_AWK_CODE="$(cat "$CRAFT_AWK_CODE_FILE")"
+# craftsmanship-params.awk: the parameters of the declarations of a line, for PARAM_COUNT.
+CRAFT_AWK_PARAMS_FILE="$(dirname "${BASH_SOURCE[0]}")/craftsmanship-params.awk"
+if [[ ! -f "$CRAFT_AWK_PARAMS_FILE" ]]; then
+  echo "ERROR: parameter reader not found at $CRAFT_AWK_PARAMS_FILE" >&2
+  exit 2
+fi
+CRAFT_AWK_PARAMS="$(cat "$CRAFT_AWK_PARAMS_FILE")"
 
 # ── Detector 1: FILE_TOO_LONG (§4.1) — language-agnostic ────────────────
 # §4.1 has no span: it is a property of the file as a whole. Its reported span
@@ -229,6 +236,8 @@ craft_fn_brace() {
       sline=NR; depth=0; open=1; sname="fn@"NR
     }
     open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    # A span still open at the end of the file is measured to its last line, never left unmeasured.
+    END { if(open){ len=NR-sline; if(len>max) emit(sname,sline,len) } }
   ' "$f" 2>/dev/null | craft_replay_fn "$f" "$max" "$flex"
 }
 
@@ -283,6 +292,8 @@ craft_class_brace() {
       match($0,/(class|struct|interface|enum|impl)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/); sname=substr($0,RSTART,RLENGTH)
     }
     open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    # A span still open at the end of the file is measured to its last line, never left unmeasured.
+    END { if(open){ len=NR-sline; if(len>max) emit(sname,sline,len) } }
   ' "$f" 2>/dev/null | craft_replay_class "$f" "$max" "$flex"
 }
 
@@ -313,32 +324,13 @@ craft_d5_param_count() {
     python|js|ts|go|rust|swift) : ;;
     *) return 0 ;;  # bash (positional $1..) + unknown grammar: fail-open
   esac
-  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"'
-    function is_decl(line) {
-      if (line ~ /(^|[^A-Za-z0-9_])(def|function|func|fn|method|sub)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(/) return 1
-      if (line ~ /[A-Za-z_][A-Za-z0-9_$]*[[:space:]]*[:=][[:space:]]*\([^)]*\)[[:space:]]*=>/) return 1
-      return 0
-    }
-    # A parameter is a part of the outer ( ) between commas at depth 0 of < >, [ ] and { }: a comma of a generic
-    # type, a default value or a nested signature separates none. => and -> close no < (issue #286).
-    function count(code,   i,n,k,c,p,d,g,cur,real) {
-      i=index(code,"("); n=length(code); d=0; g=0; cur=""; real=0
-      for(k=i;k<=n;k++){ c=substr(code,k,1); p=substr(code,k-1,1)
-        if(c=="("){ d++; if(d==1) continue }
-        else if(c==")"){ d--; if(d==0) break }
-        else if(c=="<" || c=="[" || c=="{") g++
-        else if((c==">" && p!="=" && p!="-") || c=="]" || c=="}"){ if(g>0) g-- }
-        if(d==1 && g==0 && c==","){ real+=is_param(cur); cur=""; continue }
-        cur=cur c }
-      return real+is_param(cur)
-    }
-    function is_param(p) { gsub(/^[[:space:]]+|[[:space:]]+$/,"",p); return (p!="" && p!="self" && p!="cls") }
+  awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"$'\n'"$CRAFT_AWK_PARAMS"'
     { line=$0; code=craft_code($0)
       if (in_doc) { if (line ~ /("""|'\'''\'''\'')/) in_doc=0; next }
       if (line ~ /^[[:space:]]*("""|'\'''\'''\'')/ && line !~ /("""|'\'''\'''\'').*("""|'\'''\'''\'')/) { in_doc=1; next }
       if (line ~ /^[[:space:]]*(#|\/\/|\*|-)/) next
-      if (!is_decl(line) || index(code,"(")==0) next
-      real=count(code)
+      real=0
+      for (p = next_decl(code, 1); p > 0; p = next_decl(code, p + 1)) { n = count(code, p); if (n > real) real = n }
       if(real>max) printf "%d\t%d\t%s\n", NR, real, line
     }
   ' "$f" 2>/dev/null | craft_replay_param "$f" "$max"

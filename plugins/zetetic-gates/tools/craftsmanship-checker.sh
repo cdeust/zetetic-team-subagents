@@ -219,12 +219,15 @@ collect_files_named() {
 }
 
 collect_files_full() {
-  local file root; root="$(craft_repo_root)"
+  local file root listing; root="$(craft_repo_root)"
+  # A listing git refuses is an error, never an empty tree that passes.
+  listing="$(cd "$root" && git ls-files)" || return 2
   while IFS= read -r file; do
     [[ -z "$file" ]] && continue
     should_skip_file "$file" && continue
     [[ -f "$root/$file" ]] && echo "$root/$file"
-  done < <(cd "$root" 2>/dev/null && git ls-files 2>/dev/null)
+  done <<<"$listing"
+  return 0
 }
 
 # ── Finding accounting ─────────────────────────────────────────────────
@@ -260,7 +263,9 @@ craft_effective_sev() {
 craft_emit() {
   local rule="$1" sevvar="$2" f="$3" ln="$4" raw="$5" msg="$6" endln="${7:-$4}"
   local snippet
-  snippet=$(printf '%s' "$raw" | head -c 80 | tr '\t\n' '  ')
+  # Bytes, in the C locale: under a UTF-8 locale, tr of macOS fails on 80 bytes
+  # that cut a character, and the scan stopped there (see CRAFT_SCAN_END).
+  snippet=$(printf '%s' "$raw" | LC_ALL=C head -c 80 | LC_ALL=C tr '\t\n' '  ')
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rule" "$sevvar" "$f" "$ln" "$snippet" "$msg" "$endln"
 }
 
@@ -316,12 +321,19 @@ check_file() {
 
 # Produce all finding RECORDS (one per line) for the selected file set. Runs the
 # detectors; their craft_emit output is the record stream. Stays in this pipeline.
+# It runs in a process substitution, whose exit status the main shell never sees:
+# a command that fails under set -e ends it in silence, and the findings of the
+# files after it were lost while the summary said PASSED. Its last record,
+# CRAFT_SCAN_END, is the proof that it reached its end; without it, no verdict.
+CRAFT_SCAN_END='CRAFT_SCAN_END'
 emit_all_records() {
-  local target
+  local target targets
+  targets="$($COLLECT)"
   while IFS= read -r target; do
     [[ -z "$target" ]] && continue
     check_file "$target"
-  done < <($COLLECT)
+  done <<<"$targets"
+  printf '%s\n' "$CRAFT_SCAN_END"
 }
 
 # Main-shell consumer: read each record, resolve severity (honors off / strict
@@ -332,6 +344,7 @@ craft_consume() {
   local rule sevvar f ln snippet msg endln sev label
   while IFS=$'\t' read -r rule sevvar f ln snippet msg endln; do
     [[ -z "$rule" ]] && continue
+    if [[ "$rule" == "$CRAFT_SCAN_END" ]]; then CRAFT_SCAN_COMPLETE=1; continue; fi
     # Diff scoping: under --staged, drop a finding whose span the commit never
     # touched. The measurement was still whole-file; only the blame is narrowed.
     ds_touches "$f" "$ln" "$endln" || { SUPPRESSED=$((SUPPRESSED + 1)); continue; }
@@ -353,7 +366,12 @@ case "$MODE" in
   full)   COLLECT=collect_files_full ;;
 esac
 
+CRAFT_SCAN_COMPLETE=0
 craft_consume < <(emit_all_records)
+if [[ $CRAFT_SCAN_COMPLETE -ne 1 ]]; then
+  echo "ERROR: the scan stopped before its last file; no verdict." >&2
+  exit 2
+fi
 
 # ── Summary ────────────────────────────────────────────────────────────
 echo ""

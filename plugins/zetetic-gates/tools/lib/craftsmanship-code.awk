@@ -6,34 +6,56 @@
 # templates, comments and JS/TS regular expressions removed, so that a { or a ,
 # there counts for nothing. A raw count let '{' keep a function open (never
 # measured) and '}' close it at once (measured as 2 lines), and split
-# `Record<string, string>` into two parameters. Two states outlive a line: an
-# open block comment (craft_bc) and an open template or Rust string (craft_ml).
-# A single quote opens a string in JS/TS/Python; elsewhere only a character
-# literal ('{', '\n', '\u{7b}'), never a Rust lifetime. A / opens a regular
-# expression in JS/TS where a value is expected, never after a value (x / 2).
-function craft_code(s,   out, n, i, ch, nx, q, last) {
+# `Record<string, string>` into two parameters (issue #286).
+# Two states outlive a line: an open block comment (craft_bc), and an open
+# string that may span lines (craft_ml, its closing delimiter; craft_raw when
+# no backslash escapes it). By language:
+# - comments: # in Python; // and /* */ elsewhere (// is floor division in Python);
+# - strings over lines: templates `...` (JS/TS), raw strings `...` (Go), "..." and
+#   r#"..."# (Rust), triple-quoted strings (Python, and Swift for the double quote);
+# - strings on one line: "..." elsewhere, and '...' in JS/TS/Python;
+# - a single quote elsewhere opens only a character literal ('{', '\n',
+#   '\u{7b}'), never a Rust lifetime ('a);
+# - a / opens a JS/TS regular expression where a value is expected, never after
+#   a value (x / 2) nor after < (the closing tag </li> of JSX).
+function craft_code(s,   out, n, i, ch, nx, q, last, d) {
   out = ""; n = length(s); i = 1; q = ""; last = ""
   while (i <= n) {
     ch = substr(s, i, 1); nx = substr(s, i + 1, 1)
     if (craft_bc) { if (ch == "*" && nx == "/") { craft_bc = 0; i++ }; i++; continue }
-    if (craft_ml != "" || q != "") {
-      if (ch == "\\") i++
-      else if (ch == craft_ml) craft_ml = ""
-      else if (ch == q) q = ""
+    if (craft_ml != "") {
+      if (ch == "\\" && !craft_raw) i++
+      else if (substr(s, i, length(craft_ml)) == craft_ml) { i += length(craft_ml) - 1; craft_ml = "" }
       i++; continue
     }
-    if (ch == "/" && nx == "/") break
-    if (ch == "#" && lang == "python") break
-    if (ch == "/" && nx == "*") { craft_bc = 1; i += 2; continue }
-    if (ch == "`" || (ch == "\"" && lang == "rust")) { craft_ml = ch; last = "s"; i++; continue }
+    if (q != "") { if (ch == "\\") i++; else if (ch == q) q = ""; i++; continue }
+    if (lang == "python") { if (ch == "#") break }
+    else if (ch == "/" && nx == "/") break
+    else if (ch == "/" && nx == "*") { craft_bc = 1; i += 2; continue }
+    d = craft_ml_open(s, i)
+    if (d != "") { i += length(craft_ml_text); craft_ml = d; last = "s"; continue }
     if (ch == "\"" || (ch == "'" && (lang == "js" || lang == "ts" || lang == "python"))) { q = ch; last = "s"; i++; continue }
     if (ch == "'" && craft_char_end(s, i) > 0) { i = craft_char_end(s, i) + 1; last = "s"; continue }
-    if (ch == "/" && (lang == "js" || lang == "ts") && (last == "" || index("(,=:[!&|?{};+-*%<>~^", last) > 0)) {
+    if (ch == "/" && (lang == "js" || lang == "ts") && (last == "" || index("(,=:[!&|?{};+-*%>~^", last) > 0)) {
       i = craft_regex_end(s, i) + 1; last = "s"; continue
     }
     out = out ch; if (ch != " " && ch != "\t") last = ch; i++
   }
   return out
+}
+# The closing delimiter of a string that may span lines and opens at i, "" when
+# none. Sets craft_ml_text, the text that opens it, and craft_raw.
+function craft_ml_open(s, i,   ch, t) {
+  ch = substr(s, i, 1); t = substr(s, i, 3); craft_raw = 0; craft_ml_text = ch
+  if ((lang == "python" && (t == "\"\"\"" || t == "'''")) || (lang == "swift" && t == "\"\"\"")) { craft_ml_text = t; return t }
+  if (ch == "`") { craft_raw = (lang != "js" && lang != "ts"); return ch }
+  if (lang != "rust") return ""
+  if (ch == "\"") return ch
+  if (ch == "r" && substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/ && match(substr(s, i), /^r#*"/)) {
+    craft_raw = 1; craft_ml_text = substr(s, i, RLENGTH)
+    return "\"" substr(s, i + 1, RLENGTH - 2)
+  }
+  return ""
 }
 function craft_char_end(s, i,   k) {
   if (substr(s, i + 1, 1) == "\\") { k = index(substr(s, i + 3), "'"); return k > 0 ? i + 2 + k : 0 }
