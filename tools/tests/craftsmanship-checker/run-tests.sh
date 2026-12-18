@@ -153,6 +153,73 @@ run_case "C5c an added line that looks like a diff header cannot hide a finding"
   test "$(cd spoof && FUNC_MAX=50 SIZE_FLEX_BAND=1.0 "$CHECKER" --staged 2>&1 \
           | grep -c FUNCTION_TOO_LONG)" -eq 1
 
+# C6 A BRACE THAT IS NOT CODE (issue #286). FUNCTION_TOO_LONG and CLASS_TOO_LONG
+# found the end of a span by counting every { and } of the raw line, so a brace
+# inside a string, a character, a template, a regular expression or a comment
+# moved the end: '{' left the function open, so it was never measured; '}'
+# closed it at once, so it measured 2 lines. Each case below is a function of
+# 60 lines holding one such brace, and must be reported exactly once.
+mkdir -p braces
+# A TS function of 60 body lines whose first body lines are $2, in braces/$1.
+ts_fn() {
+  local i
+  { echo "export function held(x: number): number {"; echo "$2"
+    for ((i = 1; i <= 58; i++)); do echo "  const v$i = $i;"; done
+    echo "  return x;"; echo "}"; } > "braces/$1"
+}
+ts_fn open-quote.ts "  const open = '{';"
+ts_fn close-quote.ts "  const close = \"}\";"
+ts_fn template.ts '  const t = `a } b ${x} {`;'
+ts_fn regex.ts '  const r = /\{+/g;'
+ts_fn line-comment.ts '  // the } of a comment'
+ts_fn block-comment.ts "$(printf '%s\n' '  /* a comment' '     over two lines { */')"
+# A division is no regular expression: its } still closes, and a regex read here would hide the {.
+ts_fn division.ts '  if (x / 2 > 1) { return x / 3; }'
+ts_fn template-lines.ts "$(printf '%s\n' '  const t = `a {' '  b`;')"
+{ echo "fn r<'a>(x: &'a str) -> &'a str {"; echo "    let c = '{';"
+  for ((i = 1; i <= 58; i++)); do echo "    let v$i = $i;"; done
+  echo "    x"; echo "}"; } > braces/lifetime.rs
+for f in braces/*.ts braces/*.rs; do
+  n=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files "$f" 2>&1 | grep -c FUNCTION_TOO_LONG)
+  run_case "C6 a 60-line function holding a brace that is not code ($f): reported once" test "$n" -eq 1
+done
+{ echo "class Held {"; echo "  private open = '{';"
+  for ((i = 1; i <= 320; i++)); do echo "  v$i = $i;"; done; echo "}"; } > braces/class.ts
+n=$(CLASS_MAX=300 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 FUNC_MAX=5000 "$CHECKER" --files braces/class.ts 2>&1 \
+    | grep -c CLASS_TOO_LONG)
+run_case "C6 a 320-line class holding '{' in a string: reported once" test "$n" -eq 1
+
+# C7 PARAM_COUNT COUNTS PARAMETERS, NOT COMMAS (issue #286). A comma inside a
+# generic type, a default value, a string or a nested signature separates no
+# parameter of the declaration. Each declaration of params/ok.* has at most 4.
+mkdir -p params
+cat > params/ok.ts <<'TS'
+export function a(p: number, q: string, r: Record<string, string>, s: Map<string, number>) {}
+function b(root: string, name: string, at = join(root, 'repo', '.claude'), mode = 1) {}
+function c(a = ',', b = ",", d = `,`) {}
+function d(a = [1, 2, 3], b = { x: 1, y: 2 }) {}
+const e = (a: number, cb = (x: number, y: number) => x + y, c = 1) => {};
+TS
+cat > params/ok.py <<'PY'
+def f(self, a: Dict[str, int], b=(1, 2), c="x,y"):
+    pass
+PY
+cat > params/ok.rs <<'RS'
+fn g(a: HashMap<String, u32>, b: Box<dyn Fn(u32, u32) -> u32>, c: (u8, u8)) {}
+RS
+for f in params/ok.ts params/ok.py params/ok.rs; do
+  n=$("$CHECKER" --files "$f" 2>&1 | grep -c PARAM_COUNT)
+  run_case "C7 commas inside types, defaults and strings are not parameters ($f): none reported" test "$n" -eq 0
+done
+cat > params/five.ts <<'TS'
+function h(a: Map<string, number>, b: string, c = [1, 2], d = ',', e = 5) {}
+TS
+out=$("$CHECKER" --files params/five.ts 2>&1)
+run_case "C7 five parameters among generics, arrays and strings: reported once" \
+  test "$(grep -c PARAM_COUNT <<<"$out")" -eq 1
+run_case "C7 five parameters among generics, arrays and strings: counted as 5" \
+  grep -q '5 parameters (max 4)' <<<"$out"
+
 echo "----------------------------------------"
 echo "craftsmanship-checker suite: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

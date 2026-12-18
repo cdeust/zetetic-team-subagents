@@ -42,6 +42,7 @@ check_identical() {
 check_identical "tools/zetetic-checker.sh"            "tools/zetetic-checker.sh"
 check_identical "tools/craftsmanship-checker.sh"      "tools/craftsmanship-checker.sh"
 check_identical "tools/lib/craftsmanship-detectors.sh" "tools/lib/craftsmanship-detectors.sh"
+check_identical "tools/lib/craftsmanship-code.awk"     "tools/lib/craftsmanship-code.awk"
 check_identical "hooks/pre-tool-secret-shield.py"     "hooks/pre-tool-secret-shield.py"
 check_identical "hooks/run-python.sh"                 "hooks/run-python.sh"
 check_identical ".craftsmanship.conf.example"         ".craftsmanship.conf.example"
