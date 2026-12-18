@@ -205,6 +205,18 @@ craft_fn_brace() {
   local f="$1" max="$2" flex="$3" lang="$4"
   awk -v max="$max" -v lang="$lang" "$CRAFT_AWK_CODE"'
     function emit(name,start,len){ printf "%d\t%s\t%d\n", start, name, len }
+    # Whether the body of the span opens on this line: a { once a ( ) has closed, outside any ( ), so that
+    # neither a default value ({}) nor an object type in the signature opens it. pd and shut go on across lines.
+    # The body also opens at a { left open on the header line (Then(..., function () {), or at the => { of an
+    # arrow (item => {). A ; outside any ( ) before a body ends a bodiless signature (an overload, a
+    # declaration); a ; inside the ( ) ends a member of an object type.
+    function body_opens(code,   k, ch) {
+      for (k = 1; k <= length(code); k++) { ch = substr(code, k, 1)
+        if (ch == "(") pd++
+        else if (ch == ")") { if (--pd == 0) shut = 1 }
+        else if (ch == "{" && pd == 0 && shut) return 1 }
+      return 0
+    }
     function is_fn_header(line,   w) {
       if (line ~ /(^|[^A-Za-z0-9_])(function|func|fn|def)([^A-Za-z0-9_]|$)/) return 1
       if (line ~ /=>[[:space:]]*\{/) return 1
@@ -233,9 +245,13 @@ craft_fn_brace() {
     { code=craft_code($0) }
     !open && is_fn_header(code) {
       if (is_iife_header(code)) next
-      sline=NR; depth=0; open=1; sname="fn@"NR
+      sline=NR; depth=0; open=1; seen=0; pd=0; shut=0; sname="fn@"NR
     }
-    open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c; if(depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
+    # A span opens at its header and is measured once its body has opened: a signature over several lines holds no
+    # brace before its body, and one that ends in ; before any body has none (an overload, a declaration).
+    open { o=gsub(/\{/,"{",code); c=gsub(/\}/,"}",code); depth+=o-c
+      if(!seen){ if(body_opens(code) || (NR==sline && depth>0) || code ~ /=>[[:space:]]*\{/) seen=1; else if(pd==0 && code ~ /;[[:space:]]*$/){ open=0; next } }
+      if(seen && depth<=0 && NR>sline){ len=NR-sline; if(len>max) emit(sname,sline,len); open=0 } }
     # A span still open at the end of the file is measured to its last line, never left unmeasured.
     END { if(open){ len=NR-sline; if(len>max) emit(sname,sline,len) } }
   ' "$f" 2>/dev/null | craft_replay_fn "$f" "$max" "$flex"
@@ -329,8 +345,11 @@ craft_d5_param_count() {
       if (in_doc) { if (line ~ /("""|'\'''\'''\'')/) in_doc=0; next }
       if (line ~ /^[[:space:]]*("""|'\'''\'''\'')/ && line !~ /("""|'\'''\'''\'').*("""|'\'''\'''\'')/) { in_doc=1; next }
       if (line ~ /^[[:space:]]*(#|\/\/|\*|-)/) next
+      if (pend != "") { pend = pend " " code; if (!pending()) next; code = "" }
       real=0
-      for (p = next_decl(code, 1); p > 0; p = next_decl(code, p + 1)) { n = count(code, p); if (n > real) real = n }
+      for (p = next_decl(code, 1); p > 0; p = next_decl(code, p + 1)) {
+        if (closing(code, p) == 0) { pend = substr(code, p); pline = NR; praw = line; parrow = decl_arrow; break }
+        n = count(code, p); if (n > real) real = n }
       if(real>max) printf "%d\t%d\t%s\n", NR, real, line
     }
   ' "$f" 2>/dev/null | craft_replay_param "$f" "$max"

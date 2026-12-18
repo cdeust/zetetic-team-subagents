@@ -182,6 +182,17 @@ ts_fn division.ts '  if (x / 2 > 1) { return x / 3; }'
 ts_fn template-lines.ts "$(printf '%s\n' '  const t = `a {' '  b`;')"
 # The closing tag of JSX is no regular expression: read as one, it hid the } of {items.map(.
 ts_fn jsx.tsx '  const el = <ul>{items.map((i) => <li key={i}>{i}</li>)}</ul>;'
+ts_fn jsx-self.tsx '  const el = <ul>{items.map((i) => <Item key={i} />)}</ul>;'
+# A postfix ++ ends a value: the / after it divides. A string ended by a backslash goes on.
+ts_fn postfix.ts "$(printf '%s\n' '  if (x++ / 2) {' '  }')"
+ts_fn continued.ts "$(printf '%s\n' '  if (x) { const s = "a \\' '  b"; }')"
+# A signature over several lines, as a formatter writes a long one: no brace
+# before the body, and an object type whose members end in ; and hold braces.
+{ echo "export async function held("; echo "  a: number,"; echo "  o: {"; echo "    flag?: boolean;"; echo "  } = {},"
+  echo "  b = read('x'),"; echo "): Promise<number> {"
+  for ((i = 1; i <= 58; i++)); do echo "  const v$i = $i;"; done; echo "  return a;"; echo "}"
+  echo "export function after(x: number): number {"
+  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/signature.ts
 # Rust and Go: a lifetime is no character, and a raw string escapes nothing.
 other_fn() {
   local i name
@@ -203,6 +214,35 @@ done
 n=$(CLASS_MAX=300 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 FUNC_MAX=5000 "$CHECKER" --files braces/class.ts 2>&1 \
     | grep -c CLASS_TOO_LONG)
 run_case "C6 a 320-line class holding '{' in a string: reported once" test "$n" -eq 1
+# A signature with no body (an overload, a declaration) opens no span: the
+# object of 60 lines after it is no function, and only the long one is reported.
+{ echo "export declare function over(a: string): void;"; echo "export const table = {"
+  for ((i = 1; i <= 60; i++)); do echo "  k$i: $i,"; done; echo "};"
+  echo "export function long(x: number): number {"
+  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/overload.ts
+out=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files braces/overload.ts 2>&1)
+run_case "C6 a bodiless signature, an object, a long function: the long one alone reported" \
+  test "$(grep -c FUNCTION_TOO_LONG <<<"$out")" -eq 1 -a "$(grep -c 'overload.ts:64:' <<<"$out")" -eq 1
+# A step: its function is an argument of a call still open on the header line.
+{ echo "Then('a {string} step', function (kind: string) {"; for ((i = 1; i <= 60; i++)); do echo "  use(kind, $i);"; done
+  echo "});"; echo "export function long(x: number): number {"
+  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/step.ts
+out=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files braces/step.ts 2>&1)
+run_case "C6 a long step function, then a long function: both reported" \
+  test "$(grep -c 'step.ts:1:' <<<"$out")" -eq 1 -a "$(grep -c 'step.ts:63:' <<<"$out")" -eq 1
+# A callback whose parameter has no ( ): its body opens all the same, and both
+# it and the function after it are measured.
+{ echo "items.forEach(item => {"; for ((i = 1; i <= 60; i++)); do echo "  use(item, $i);"; done; echo "});"
+  echo "export function long(x: number): number {"
+  for ((i = 1; i <= 59; i++)); do echo "  const v$i = $i;"; done; echo "  return x;"; echo "}"; } > braces/callback.ts
+out=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files braces/callback.ts 2>&1)
+run_case "C6 a long callback without ( ), then a long function: both reported" \
+  test "$(grep -c 'callback.ts:1:' <<<"$out")" -eq 1 -a "$(grep -c 'callback.ts:63:' <<<"$out")" -eq 1
+# A span still open at the end of the file is measured to its last line.
+{ echo "export function cut(x: number): number {"
+  for ((i = 1; i <= 61; i++)); do echo "  const v$i = $i;"; done; } > braces/unclosed.ts
+n=$(FUNC_MAX=50 SIZE_FLEX_BAND=1.0 FILE_MAX=5000 "$CHECKER" --files braces/unclosed.ts 2>&1 | grep -c FUNCTION_TOO_LONG)
+run_case "C6 a function the file never closes: reported once" test "$n" -eq 1
 
 # C7 PARAM_COUNT COUNTS PARAMETERS, NOT COMMAS (issue #286). A comma inside a
 # generic type, a default value, a string or a nested signature separates no
@@ -217,10 +257,26 @@ function d(a = [1, 2, 3], b = { x: 1, y: 2 }) {}
 const e = (a: number, cb = (x: number, y: number) => x + y, c = 1) => {};
 function g({ a, b, c, d, e }: Options, [x, y]: Pair) {}
 const post = (name, p, { headers = {}, body = '{"m":[{"r":"u","c":"x"}]}' } = {}) => fetch(name, p);
+register(
+  a,
+  b,
+  c,
+  d,
+  e,
+);
+const tuple = (
+  a,
+  b,
+  c,
+  d,
+  e
+);
 TS
 cat > params/ok.py <<'PY'
 def f(self, a: Dict[str, int], b=(1, 2), c="x,y"):
     pass
+rect_def = (x, y, w, h, angle)
+fn = (a, b, c, d, e)
 PY
 cat > params/ok.rs <<'RS'
 fn g(a: HashMap<String, u32>, b: Box<dyn Fn(u32, u32) -> u32>, c: (u8, u8)) {}
@@ -264,17 +320,22 @@ printf '%s\n' 'def g():' '    """Reads the files' '    src/*.py, then more.' '  
 printf '%s\n' 'func f(a <-chan int, b int, c int, d int, e int) {}' > params/five/chan.go
 printf '%s\n' 'function f(a, b = a < 0, c, d, e) {}' > params/five/compare.ts
 printf '%s\n' 'fn g(a: HashMap<String, u32>, b: u8, c: (u8, u8), d: &str, e: u8) {}' > params/five/generic.rs
+# Signatures over several lines, as a formatter writes long ones.
+printf '%s\n' 'export function laneCount(' '  throughput: Throughput,' '  scenarios: number,' '  total: ShardLoad,' \
+  '  groups: number,' '  plan: (count: number) => readonly ShardLoad[],' '): number {' '  return 0;' '}' > params/five/multiline.ts
+printf '%s\n' 'const f = (' '  a: number,' '  b: Map<string, number>,' '  c = 1,' '  d = [1, 2],' '  e = ",",' '): void => {' '};' \
+  > params/five/multiline-arrow.ts
 for f in params/five/*; do
   out=$("$CHECKER" --files "$f" 2>&1)
   run_case "C7 five parameters ($f): counted as 5" grep -q '5 parameters (max 4)' <<<"$out"
 done
 
 # C8 A SCAN THAT STOPS GIVES NO VERDICT. The records are produced in a process
-# substitution whose exit status was never read: under a UTF-8 locale, tr of
-# macOS failed on a snippet of 80 bytes that cut a character, the scan ended
-# there, and the files after it were never measured while the summary said
-# PASSED. The snippet is now cut in the C locale, and a scan that does not reach
-# its end exits 2.
+# substitution whose exit status was never read: a command that failed ended the
+# scan, the files after it were never measured, and the summary said PASSED.
+# Under a UTF-8 locale, tr of macOS failed so on a snippet of 80 bytes that cut a
+# character. The snippet is now cut by bash in the C locale, with no pipe, and a
+# scan that does not reach its end exits 2.
 mkdir -p stop && ( cd stop && git init -q . ) >/dev/null 2>&1
 { printf 'export function f(): void { // %s\xc3\xa9\n' "$(printf 'x%.0s' {1..48})"
   for i in $(seq 1 61); do echo "  const v$i = $i;"; done
@@ -286,14 +347,40 @@ if [[ -n "$utf8" ]]; then
   out=$(cd stop && LC_ALL="$utf8" FUNC_MAX=50 FILE_MAX=500 "$CHECKER" --full 2>&1); rc=$?
   run_case "C8 under $utf8, a snippet cut inside a character: both files measured" \
     test "$(grep -c '(error)' <<<"$out")" -eq 2 -a "$rc" -eq 1
+else
+  echo "SKIP: C8 under a UTF-8 locale: this host has none"
 fi
-mkdir -p failing-tr && printf '#!/bin/sh\nexit 1\n' > failing-tr/tr && chmod +x failing-tr/tr
-out=$(cd stop && PATH="$tmp/failing-tr:$PATH" "$CHECKER" --full 2>&1); rc=$?
+# A detector that fails stops the scan: an awk on PATH that always fails.
+mkdir -p failing && printf '#!/bin/sh\nexit 1\n' > failing/awk && chmod +x failing/awk
+out=$(cd stop && PATH="$tmp/failing:$PATH" "$CHECKER" --full 2>&1); rc=$?
 run_case "C8 a scan that stops on a failing command: exit 2" test "$rc" -eq 2
 run_case "C8 a scan that stops on a failing command: no PASSED" bash -c '! grep -q PASSED <<<"$1"' _ "$out"
+# A scan that stops after an error was found still blocks (exit 1): the hooks
+# pass an exit of 2. The awk here fails only on the second file.
+mkdir -p stop2 failing-late && ( cd stop2 && git init -q . ) >/dev/null 2>&1
+{ echo "export function f(): void {"; for i in $(seq 1 61); do echo "  const v$i = $i;"; done; echo "}"; } > stop2/a.ts
+echo "export const z = 1;" > stop2/z.ts
+( cd stop2 && git add a.ts z.ts ) >/dev/null 2>&1
+printf '#!/bin/sh\ncase "$*" in *z.ts*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v awk)" > failing-late/awk
+chmod +x failing-late/awk
+out=$(cd stop2 && PATH="$tmp/failing-late:$PATH" FUNC_MAX=50 "$CHECKER" --full 2>&1); rc=$?
+run_case "C8 a scan that stops after an error: exit 1, no verdict" \
+  bash -c 'test "$1" -eq 1 && grep -q "no verdict" <<<"$2"' _ "$rc" "$out"
 mkdir -p norepo
 out=$(cd norepo && GIT_CEILING_DIRECTORIES="$tmp" "$CHECKER" --full 2>&1); rc=$?
 run_case "C8 --full where git lists no tree: exit 2, never an empty tree that passes" test "$rc" -eq 2
+
+# C9 A NAMED PATH THAT DOES NOT EXIST IS REFUSED. Under zsh, an unquoted
+# --files $FILES passes the whole list as one argument: the checker skipped that
+# path as absent and said PASSED, having read nothing.
+out=$(cd stop && "$CHECKER" --files "a.ts b.txt" 2>&1); rc=$?
+run_case "C9 a list passed as one path: exit 2" test "$rc" -eq 2
+run_case "C9 a list passed as one path: named in the error" grep -q 'no such file: a.ts b.txt' <<<"$out"
+out=$(cd stop && "$CHECKER" --files a.ts gone.ts 2>&1); rc=$?
+run_case "C9 an absent path beside a present one: exit 2" test "$rc" -eq 2
+mkdir -p stop/dir
+out=$(cd stop && "$CHECKER" --files dir 2>&1); rc=$?
+run_case "C9 a directory is no file to judge, and no error: exit 0" test "$rc" -eq 0
 
 echo "----------------------------------------"
 echo "craftsmanship-checker suite: $PASS passed, $FAIL failed"

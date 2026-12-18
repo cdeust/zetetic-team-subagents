@@ -178,6 +178,15 @@ case "${1:-}" in
   # which silently prints an empty help. '[[:space:]]*' works on both seds.
   *) sed -n '2,/^$/s/^#[[:space:]]*//p' "$0"; exit 2 ;;
 esac
+# A named path that does not exist is a usage error, never a file that passes:
+# under zsh, an unquoted --files $FILES passes the whole list as one path. A path
+# that exists and is no regular file (a directory, a gitlink) is still skipped.
+for named in "${FILES[@]}"; do
+  if [[ ! -e "$named" && ! -L "$named" ]]; then
+    echo "ERROR: no such file: $named" >&2
+    exit 2
+  fi
+done
 
 # ── Should-skip decision ───────────────────────────────────────────────
 should_skip_file() {
@@ -263,9 +272,11 @@ craft_effective_sev() {
 craft_emit() {
   local rule="$1" sevvar="$2" f="$3" ln="$4" raw="$5" msg="$6" endln="${7:-$4}"
   local snippet
-  # Bytes, in the C locale: under a UTF-8 locale, tr of macOS fails on 80 bytes
-  # that cut a character, and the scan stopped there (see CRAFT_SCAN_END).
-  snippet=$(printf '%s' "$raw" | LC_ALL=C head -c 80 | LC_ALL=C tr '\t\n' '  ')
+  # The first 80 bytes, cut by bash in the C locale: no pipe, so neither tr of
+  # macOS on a character cut in two under UTF-8 nor head closing on a long line
+  # can stop the scan (see CRAFT_SCAN_END).
+  local LC_ALL=C
+  snippet="${raw:0:80}"; snippet="${snippet//$'\t'/ }"; snippet="${snippet//$'\n'/ }"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rule" "$sevvar" "$f" "$ln" "$snippet" "$msg" "$endln"
 }
 
@@ -368,8 +379,11 @@ esac
 
 CRAFT_SCAN_COMPLETE=0
 craft_consume < <(emit_all_records)
+# A scan that stopped gives no verdict: exit 2, or 1 once it has already found a
+# blocking error, since the hooks pass an exit of 2 (fail-open) and must not pass that.
 if [[ $CRAFT_SCAN_COMPLETE -ne 1 ]]; then
   echo "ERROR: the scan stopped before its last file; no verdict." >&2
+  [[ $ERRORS -gt 0 ]] && exit 1
   exit 2
 fi
 
